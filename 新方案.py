@@ -6,9 +6,23 @@ from torch_geometric.nn import GATConv, MessagePassing
 from torch_geometric.utils import softmax
 from sklearn.linear_model import LogisticRegression
 import numpy as np
-import copy
+import random
 import warnings
 warnings.filterwarnings('ignore')
+
+# ==========================================
+# 0. 固定随机种子 (保证结果可复现)
+# ==========================================
+def set_seed(seed=42):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
+
+set_seed(42)
 
 # ==========================================
 # 1. 数据准备
@@ -24,13 +38,23 @@ data = data.to(device)
 def compute_lsgat_scaling_scores(edge_index, num_nodes, num_layers, beta=0.6, device='cpu'):
     """计算LSGAT每层的重叠度和缩放系数 lss"""
     print("正在离线计算重叠度与缩放系数...")
+    
+    edge_index = edge_index.to(device)
+    
+    # 修复点：所有的张量都显式加上 device=device
+    values = torch.ones(edge_index.size(1), device=device)
     adj = torch.sparse_coo_tensor(
-        edge_index, torch.ones(edge_index.size(1)), (num_nodes, num_nodes)
-    ).to(device)
+        edge_index, values, (num_nodes, num_nodes), device=device
+    )
+    
     # 加自环
+    loop_index = torch.arange(num_nodes, device=device)
+    loop_index = torch.stack([loop_index, loop_index], dim=0)
+    loop_values = torch.ones(num_nodes, device=device)
+    
     adj = adj + torch.sparse_coo_tensor(
-        torch.arange(num_nodes).repeat(2, 1), torch.ones(num_nodes), (num_nodes, num_nodes)
-    ).to(device)
+        loop_index, loop_values, (num_nodes, num_nodes), device=device
+    )
     
     lss_all_layers = []
     A_power = adj.clone()
@@ -55,7 +79,7 @@ def compute_lsgat_scaling_scores(edge_index, num_nodes, num_layers, beta=0.6, de
     return lss_all_layers
 
 # ==========================================
-# 3. 自定义卷积层：LSGATConv 和 PTALSConv
+# 3. 自定义卷积层：LSGATConv 和 PTALSConv 结合
 # ==========================================
 class LSGATConv(MessagePassing):
     def __init__(self, in_channels, out_channels, heads=1, concat=True, negative_slope=0.2, dropout=0.0, use_mask=False):
@@ -163,7 +187,7 @@ class DeepPTALS(nn.Module):
 # ==========================================
 def generate_probe_masks(model, data, num_layers, delta=0.1):
     """冻结模型，提取特征，拟合探针，计算熵并生成Mask"""
-    print("正在运行探针熵诊断，生成PTALS掩码...")
+    print("\n正在运行探针熵诊断，生成PTALS掩码...")
     model.eval()
     x, edge_index = data.x, data.edge_index
     hidden_features = []
@@ -180,13 +204,13 @@ def generate_probe_masks(model, data, num_layers, delta=0.1):
     mask_list = []
     
     # 基准层熵 (第1层)
-    base_probe = LogisticRegression(max_iter=500, multi_class='multinomial')
+    base_probe = LogisticRegression(max_iter=1000, multi_class='multinomial')
     base_probe.fit(hidden_features[0][data.train_mask.cpu().numpy()], y[data.train_mask.cpu().numpy()])
     base_probs = base_probe.predict_proba(hidden_features[0])
     base_entropy = -np.sum(base_probs * np.log(base_probs + 1e-12), axis=1)
     
     for l in range(num_layers):
-        probe = LogisticRegression(max_iter=500, multi_class='multinomial')
+        probe = LogisticRegression(max_iter=1000, multi_class='multinomial')
         probe.fit(hidden_features[l][data.train_mask.cpu().numpy()], y[data.train_mask.cpu().numpy()])
         probs = probe.predict_proba(hidden_features[l])
         entropy = -np.sum(probs * np.log(probs + 1e-12), axis=1)
@@ -197,8 +221,10 @@ def generate_probe_masks(model, data, num_layers, delta=0.1):
         mask_tensor = torch.tensor(mask, dtype=torch.float32).to(device)
         mask_list.append(mask_tensor)
         
-        collapse_rate = mask.mean() * 100
-        print(f"  第 {l+1:02d} 层探针诊断: 信息坍缩节点比例 {collapse_rate:.1f}%")
+        # 打印诊断信息 (只打印前5层、中间层和最后几层，避免刷屏)
+        if l < 5 or l >= num_layers - 5 or l % 5 == 0:
+            collapse_rate = mask.mean() * 100
+            print(f"  -> 第 {l+1:02d} 层探针诊断: 信息坍缩节点比例 {collapse_rate:.1f}%")
         
     return mask_list
 
@@ -240,16 +266,19 @@ if __name__ == '__main__':
     HIDDEN = 8
     HEADS = 8
     
-    print(f"\n🚀 开始对比实验 (深度 = {NUM_LAYERS} 层) 🚀\n")
+    print(f"\n🚀 开始对比实验 (深度 = {NUM_LAYERS} 层) 🚀")
+    print(f"运行设备: {device}")
     
     # 1. 预处理 LSGAT 系数
     lss_list = compute_lsgat_scaling_scores(data.edge_index, data.num_nodes, NUM_LAYERS, beta=0.6, device=device)
     
     # 2. 训练官方 GAT
+    print("\n[1/3] 训练基线 GAT...")
     gat_model = DeepGAT(dataset.num_features, HIDDEN, dataset.num_classes, NUM_LAYERS, HEADS).to(device)
     train_and_evaluate(gat_model, data, "基线 GAT")
     
     # 3. 训练 LSGAT
+    print("\n[2/3] 训练 LSGAT 基线...")
     lsgat_model = DeepLSGAT(dataset.num_features, HIDDEN, dataset.num_classes, NUM_LAYERS, HEADS).to(device)
     lsgat_model.lss_list = lss_list
     train_and_evaluate(lsgat_model, data, "LSGAT 基线")
@@ -258,6 +287,7 @@ if __name__ == '__main__':
     mask_list = generate_probe_masks(lsgat_model, data, NUM_LAYERS, delta=0.1)
     
     # 5. 训练 PTALS (我们的方案)
+    print("\n[3/3] 训练 PTALS (我们的方案)...")
     ptals_model = DeepPTALS(dataset.num_features, HIDDEN, dataset.num_classes, NUM_LAYERS, HEADS).to(device)
     ptals_model.lss_list = lss_list
     ptals_model.mask_list = mask_list
