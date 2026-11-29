@@ -49,7 +49,7 @@ def compute_lsgat_scaling_scores(edge_index, num_nodes, num_layers, beta=0.6, de
         
         d_over = torch.sparse.sum(A_power, dim=0).to_dense()
         
-        # ★ 防止 Inf：如果节点度数极高，矩阵连乘会溢出为 Inf。我们用大数截断。
+        # 防止 Inf
         d_over = torch.clamp(d_over, max=1e6)
         
         # 论文 Eq. 6
@@ -61,7 +61,7 @@ def compute_lsgat_scaling_scores(edge_index, num_nodes, num_layers, beta=0.6, de
         d_over_star = d_over / (tau + 1e-12)
         lss = torch.where(d_over_star <= 1.0, torch.ones_like(d_over_star), 1.0 / d_over_star)
         
-        # ★ 工程必需：如果 lss 过小，Softmax 前 logits 全变 0，模型直接死亡。截断在 0.01
+        # 工程必需：防止深层 lss 过小导致梯度消失
         lss = torch.clamp(lss, min=0.01) 
         
         lss_all_layers.append(lss)
@@ -70,6 +70,9 @@ def compute_lsgat_scaling_scores(edge_index, num_nodes, num_layers, beta=0.6, de
 class LSGATConv(MessagePassing):
     def __init__(self, in_channels, out_channels, heads=1, concat=True, negative_slope=0.2, dropout=0.0, use_mask=False):
         super().__init__(aggr='add', node_dim=0)
+        # ★ 修复：补上属性赋值
+        self.in_channels = in_channels
+        self.out_channels = out_channels
         self.heads = heads
         self.concat = concat
         self.negative_slope = negative_slope
@@ -78,7 +81,7 @@ class LSGATConv(MessagePassing):
         
         self.lin = nn.Linear(in_channels, heads * out_channels, bias=False)
         self.att = nn.Parameter(torch.Tensor(1, heads, 2 * out_channels))
-        # 对应原论文的 Glorot 初始化
+        # Glorot 初始化
         nn.init.xavier_uniform_(self.lin.weight)
         nn.init.xavier_uniform_(self.att)
     
@@ -95,13 +98,13 @@ class LSGATConv(MessagePassing):
         # 论文 Eq. 1: a^T [Wh_i || Wh_j]
         alpha = (torch.cat([x_i, x_j], dim=-1) * self.att).sum(dim=-1)
         
-        # ★ 核心干预逻辑 (结合论文 Eq. 9)
+        # ★ 核心干预逻辑
         if self.use_mask and mask_j is not None:
             # PTALS 方案
             effective_lss = mask_j * lss_j + (1.0 - mask_j) * 1.0
             alpha = alpha * effective_lss.view(-1, 1)
         else:
-            # LSGAT 方案 (无差别施加缩放)
+            # LSGAT 方案
             alpha = alpha * lss_j.view(-1, 1)
             
         alpha = F.leaky_relu(alpha, self.negative_slope)
@@ -110,7 +113,7 @@ class LSGATConv(MessagePassing):
         return x_j * alpha.view(-1, self.heads, 1)
 
 # ==========================================
-# 模型定义 (严格去除了残差与 LayerNorm)
+# 模型定义 (严格去除残差与 LayerNorm)
 # ==========================================
 class DeepGAT(nn.Module):
     def __init__(self, in_channels, hidden_channels, out_channels, num_layers, heads=8):
@@ -185,7 +188,6 @@ def generate_probe_masks(model, data, num_layers, delta=0.0):
     y = data.y.cpu().numpy()
     mask_list = []
     
-    # 用第1层作为基准
     base_probe = LogisticRegression(max_iter=1000, multi_class='multinomial')
     base_probe.fit(hidden_features[0][data.train_mask.cpu().numpy()], y[data.train_mask.cpu().numpy()])
     base_entropy = -np.sum(base_probe.predict_proba(hidden_features[0]) * np.log(base_probe.predict_proba(hidden_features[0]) + 1e-12), axis=1)
@@ -198,7 +200,6 @@ def generate_probe_masks(model, data, num_layers, delta=0.0):
         
         delta_H = entropy - base_entropy
         
-        # ★ 找出相对坍缩较严重的节点（这里因为熵都在增加，直接用中位数作为筛选标准，即抓前50%的相对严重者）
         threshold = np.median(delta_H) 
         mask = (delta_H > threshold).astype(np.float32)
         
@@ -212,7 +213,6 @@ def generate_probe_masks(model, data, num_layers, delta=0.0):
     return mask_list
 
 def train_and_evaluate(model, data, model_name, epochs=1000, lr=0.005, weight_decay=5e-4):
-    # 对应原论文参数
     optimizer = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=weight_decay)
     best_val_acc = 0
     best_test_acc = 0
