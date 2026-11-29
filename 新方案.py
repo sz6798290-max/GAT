@@ -66,8 +66,8 @@ def compute_lsgat_scaling_scores(edge_index, num_nodes, num_layers, beta=0.6, de
         lss = torch.where(d_over_star <= 1.0, torch.ones_like(d_over_star), 1.0 / d_over_star)
         lss = torch.clamp(lss, min=0.01) 
         
-        # ★ 修复：将结果转回 float32，以便与神经网络兼容
-        lss_all_layers.append(lss.float())
+        # 确保转回 float32
+        lss_all_layers.append(lss.float().to(device))
     return lss_all_layers
 
 class LSGATConv(MessagePassing):
@@ -87,6 +87,12 @@ class LSGATConv(MessagePassing):
         nn.init.xavier_uniform_(self.att)
     
     def forward(self, x, edge_index, lss, mask=None):
+        # ★ 核心修复：在这里强制拦截，全部转成 float32
+        x = x.float()
+        lss = lss.float()
+        if mask is not None:
+            mask = mask.float()
+            
         x = self.lin(x).view(-1, self.heads, self.out_channels)
         out = self.propagate(edge_index, x=x, lss=lss, mask=mask)
         if self.concat:
