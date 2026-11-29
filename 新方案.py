@@ -27,11 +27,13 @@ device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 data = data.to(device)
 
 # ==========================================
-# 核心修复：用归一化替代截断，保留深层的区分度
+# 核心修复：使用 float64 防溢出，最后转回 float32
 # ==========================================
 def compute_lsgat_scaling_scores(edge_index, num_nodes, num_layers, beta=0.6, device='cpu'):
     print("正在离线计算重叠度与缩放系数...")
     edge_index = edge_index.to(device)
+    
+    # 使用 float64 防止计算过程中溢出
     values = torch.ones(edge_index.size(1), device=device, dtype=torch.float64)
     adj = torch.sparse_coo_tensor(edge_index, values, (num_nodes, num_nodes), device=device).to(torch.float64)
     
@@ -46,7 +48,7 @@ def compute_lsgat_scaling_scores(edge_index, num_nodes, num_layers, beta=0.6, de
     for l in range(1, num_layers + 1):
         if l > 1:
             A_power = torch.sparse.mm(A_power, adj)
-            # ★ 修复：除以最大值防止溢出，完全不影响最终的 lss 比例
+            # 归一化防止 Inf
             max_val = A_power.values().max()
             if max_val > 0:
                 A_power = torch.sparse_coo_tensor(
@@ -54,7 +56,7 @@ def compute_lsgat_scaling_scores(edge_index, num_nodes, num_layers, beta=0.6, de
                 ).to(device)
         
         d_over = torch.sparse.sum(A_power, dim=0).to_dense()
-        d_over = d_over / d_over.mean()  # 再次缩放，确保数值平稳
+        d_over = d_over / d_over.mean() 
         
         eta = beta * num_nodes + (1 - beta) * num_nodes / torch.exp(torch.tensor(l, device=device, dtype=torch.float64))
         eta_int = max(1, min(int(eta.item()), num_nodes))
@@ -64,7 +66,8 @@ def compute_lsgat_scaling_scores(edge_index, num_nodes, num_layers, beta=0.6, de
         lss = torch.where(d_over_star <= 1.0, torch.ones_like(d_over_star), 1.0 / d_over_star)
         lss = torch.clamp(lss, min=0.01) 
         
-        lss_all_layers.append(lss)
+        # ★ 修复：将结果转回 float32，以便与神经网络兼容
+        lss_all_layers.append(lss.float())
     return lss_all_layers
 
 class LSGATConv(MessagePassing):
@@ -191,7 +194,7 @@ def generate_probe_masks(model, data, lss_list, num_layers, delta=0.1):
         delta_H = entropy - base_entropy
         
         lss = lss_list[l].cpu().numpy()
-        is_high_overlap = (lss < 0.99)  # 适当放宽一点判定标准
+        is_high_overlap = (lss < 0.99) 
         
         mask = np.ones(len(lss), dtype=np.float32)
         healthy_but_high_overlap = is_high_overlap & (delta_H <= delta)
