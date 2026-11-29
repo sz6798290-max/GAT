@@ -26,16 +26,19 @@ data = dataset[0]
 device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 data = data.to(device)
 
+# ==========================================
+# 核心修复：用归一化替代截断，保留深层的区分度
+# ==========================================
 def compute_lsgat_scaling_scores(edge_index, num_nodes, num_layers, beta=0.6, device='cpu'):
     print("正在离线计算重叠度与缩放系数...")
     edge_index = edge_index.to(device)
-    values = torch.ones(edge_index.size(1), device=device)
-    adj = torch.sparse_coo_tensor(edge_index, values, (num_nodes, num_nodes), device=device)
+    values = torch.ones(edge_index.size(1), device=device, dtype=torch.float64)
+    adj = torch.sparse_coo_tensor(edge_index, values, (num_nodes, num_nodes), device=device).to(torch.float64)
     
     loop_index = torch.arange(num_nodes, device=device)
     loop_index = torch.stack([loop_index, loop_index], dim=0)
-    loop_values = torch.ones(num_nodes, device=device)
-    adj = adj + torch.sparse_coo_tensor(loop_index, loop_values, (num_nodes, num_nodes), device=device)
+    loop_values = torch.ones(num_nodes, device=device, dtype=torch.float64)
+    adj = adj + torch.sparse_coo_tensor(loop_index, loop_values, (num_nodes, num_nodes), device=device).to(torch.float64)
     
     lss_all_layers = []
     A_power = adj.clone()
@@ -43,11 +46,17 @@ def compute_lsgat_scaling_scores(edge_index, num_nodes, num_layers, beta=0.6, de
     for l in range(1, num_layers + 1):
         if l > 1:
             A_power = torch.sparse.mm(A_power, adj)
+            # ★ 修复：除以最大值防止溢出，完全不影响最终的 lss 比例
+            max_val = A_power.values().max()
+            if max_val > 0:
+                A_power = torch.sparse_coo_tensor(
+                    A_power.indices(), A_power.values() / max_val, A_power.size()
+                ).to(device)
         
         d_over = torch.sparse.sum(A_power, dim=0).to_dense()
-        d_over = torch.clamp(d_over, max=1e6)
+        d_over = d_over / d_over.mean()  # 再次缩放，确保数值平稳
         
-        eta = beta * num_nodes + (1 - beta) * num_nodes / torch.exp(torch.tensor(l, device=device))
+        eta = beta * num_nodes + (1 - beta) * num_nodes / torch.exp(torch.tensor(l, device=device, dtype=torch.float64))
         eta_int = max(1, min(int(eta.item()), num_nodes))
         tau = torch.kthvalue(d_over, eta_int).values 
         
@@ -151,9 +160,6 @@ class DeepPTALS(nn.Module):
                 x = F.dropout(x, p=0.6, training=self.training)
         return x
 
-# ==========================================
-# 核心修复：精准锁定被LSGAT压制但健康的节点
-# ==========================================
 def generate_probe_masks(model, data, lss_list, num_layers, delta=0.1):
     print("\n正在运行探针熵诊断，生成PTALS掩码...")
     model.eval()
@@ -170,7 +176,6 @@ def generate_probe_masks(model, data, lss_list, num_layers, delta=0.1):
     y = data.y.cpu().numpy()
     mask_list = []
     
-    # 采用第2层（index 1）作为基准层
     base_idx = 1 
     base_probe = LogisticRegression(max_iter=1000, multi_class='multinomial')
     base_probe.fit(hidden_features[base_idx][data.train_mask.cpu().numpy()], y[data.train_mask.cpu().numpy()])
@@ -185,14 +190,10 @@ def generate_probe_masks(model, data, lss_list, num_layers, delta=0.1):
         
         delta_H = entropy - base_entropy
         
-        # 当前层的 lss 和 高重叠度掩码
         lss = lss_list[l].cpu().numpy()
-        is_high_overlap = (lss < 1.0)  # LSGAT 要压制的嫌疑犯名单
+        is_high_overlap = (lss < 0.99)  # 适当放宽一点判定标准
         
-        # ★ 逻辑：默认所有节点保留（Mask=1，也就是 LSGAT 的原公式）
-        mask = np.ones(num_layers_of_nodes, dtype=np.float32) if False else np.ones(len(lss), dtype=np.float32)
-        
-        # ★ 只有在“高重叠度名单”里，且“熵退化不超过容忍度delta”的健康节点，才豁免（Mask=0）
+        mask = np.ones(len(lss), dtype=np.float32)
         healthy_but_high_overlap = is_high_overlap & (delta_H <= delta)
         mask[healthy_but_high_overlap] = 0.0
         
@@ -251,7 +252,6 @@ if __name__ == '__main__':
     lsgat_model.lss_list = lss_list
     train_and_evaluate(lsgat_model, data, "LSGAT 基线")
     
-    # 传入 lss_list 用于精准判定
     mask_list = generate_probe_masks(lsgat_model, data, lss_list, NUM_LAYERS, delta=0.1)
     
     print("\n[3/3] 训练 PTALS (我们的方案)...")
