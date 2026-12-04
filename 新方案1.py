@@ -1,164 +1,217 @@
+# ============================================================
+# 预实验：条件数能否预判 GCN 在节点分类上的相对增益？
+# 在 Colab 中直接运行（建议开启 GPU：Runtime -> Change runtime type -> T4 GPU）
+# ============================================================
+
+# 第 1 步：安装依赖（约 1-2 分钟）
+!pip install torch_geometric -q
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch_geometric.datasets import Planetoid
-from torch_geometric.nn import MessagePassing
-from torch_geometric.utils import softmax
 import numpy as np
-import random
-import warnings
-warnings.filterwarnings('ignore')
+import scipy.sparse as sp
+from scipy.sparse.linalg import eigsh
+import matplotlib.pyplot as plt
 
-def set_seed(seed=42):
-    random.seed(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(seed)
-        torch.backends.cudnn.deterministic = True
+from torch_geometric.datasets import Planetoid, Amazon, WikipediaNetwork, HeterophilousGraphDataset
+from torch_geometric.utils import to_undirected, remove_self_loops
 
-set_seed(42)
-
-dataset = Planetoid(root='/tmp/Cora', name='Cora')
-data = dataset[0]
 device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-data = data.to(device)
+print(f'Using device: {device}')
 
-# ==========================================
-# 1. 计算重叠度与缩放系数（向量迭代法）
-# ==========================================
-def compute_lss(edge_index, num_nodes, num_layers, beta):
-    edge_index = edge_index.to(device)
-    values = torch.ones(edge_index.size(1), device=device)
-    adj = torch.sparse_coo_tensor(edge_index, values, (num_nodes, num_nodes), device=device)
-    loop_i = torch.arange(num_nodes, device=device)
-    loop_i = torch.stack([loop_i, loop_i])
-    loop_v = torch.ones(num_nodes, device=device)
-    adj = adj + torch.sparse_coo_tensor(loop_i, loop_v, (num_nodes, num_nodes), device=device)
-    
-    lss_list = []
-    d_over = torch.ones(num_nodes, device=device)
-    
-    for l in range(1, num_layers + 1):
-        d_over = torch.sparse.mm(adj, d_over.unsqueeze(1)).squeeze(1)
-        max_v = d_over.max()
-        if max_v > 0:
-            d_over = d_over / max_v
-        
-        eta = beta * num_nodes + (1 - beta) * num_nodes / np.exp(l)
-        eta_int = max(1, min(int(eta), num_nodes))
-        tau = torch.kthvalue(d_over, eta_int).values
-        
-        d_over_star = d_over / (tau + 1e-12)
-        lss = torch.where(d_over_star <= 1.0, torch.ones_like(d_over_star), 1.0 / d_over_star)
-        lss_list.append(lss.float())
-    return lss_list
+# ============================================================
+# 第 2 步：定义工具函数
+# ============================================================
 
-# ==========================================
-# 2. LSGAT 卷积层
-# ==========================================
-class LSGATConv(MessagePassing):
-    def __init__(self, in_c, out_c, heads=1, concat=True, dropout=0.0):
-        super().__init__(aggr='add', node_dim=0)
-        self.in_c = in_c
-        self.out_c = out_c
-        self.heads = heads
-        self.concat = concat
-        self.dropout = dropout
-        self.lin = nn.Linear(in_c, heads * out_c, bias=False)
-        self.att = nn.Parameter(torch.Tensor(1, heads, 2 * out_c))
-        nn.init.xavier_uniform_(self.lin.weight)
-        nn.init.xavier_uniform_(self.att)
-    
-    def forward(self, x, edge_index, lss):
-        x = self.lin(x.float()).view(-1, self.heads, self.out_c)
-        out = self.propagate(edge_index, x=x, lss=lss.float())
-        if self.concat:
-            out = out.view(-1, self.heads * self.out_c)
-        else:
-            out = out.mean(dim=1)
-        return out
-    
-    def message(self, x_i, x_j, lss_j, index, ptr, size_i):
-        alpha = (torch.cat([x_i, x_j], dim=-1) * self.att).sum(dim=-1)
-        alpha = alpha * lss_j.view(-1, 1)  # ★ LSGAT 核心
-        alpha = F.leaky_relu(alpha, 0.2)
-        alpha = softmax(alpha, index, ptr, size_i)
-        alpha = F.dropout(alpha, p=self.dropout, training=self.training)
-        return x_j * alpha.view(-1, self.heads, 1)
+def compute_condition_number(edge_index, num_nodes):
+    """计算对称归一化邻接矩阵的谱条件数：lambda_max / |lambda_min_nonzero|"""
+    row, col = edge_index.cpu().numpy()
+    A = sp.coo_matrix((np.ones(len(row)), (row, col)), shape=(num_nodes, num_nodes))
+    A = A + A.T
+    A = (A > 0).astype(np.float64)
+    A = A + sp.eye(num_nodes)  # 加自环
+    deg = np.array(A.sum(1)).flatten()
+    D = sp.diags(1.0 / np.sqrt(deg))
+    A_norm = (D @ A @ D).tocsc()
 
-# ==========================================
-# 3. LSGAT 模型
-# ==========================================
-class LSGAT(nn.Module):
-    def __init__(self, in_c, hid_c, out_c, num_layers, heads, dropout):
+    # 求最小模非零特征值：用 shift-invert 靠近 0
+    try:
+        vals = eigsh(A_norm, k=6, sigma=1e-3, which='LM', return_eigenvectors=False)
+    except Exception as e:
+        print(f"  shift-invert 失败({e})，回退到 which='SM'")
+        vals = eigsh(A_norm, k=6, which='SM', return_eigenvectors=False, maxiter=5000)
+
+    abs_vals = np.abs(vals)
+    nonzero = abs_vals[abs_vals > 1e-6]
+    lam_min = np.min(nonzero) if len(nonzero) > 0 else 1.0
+    return 1.0 / lam_min  # lambda_max = 1（连通图）
+
+def get_adj_norm_torch(edge_index, num_nodes, device):
+    """构建 torch 稀疏归一化邻接矩阵"""
+    row, col = edge_index
+    mask = row != col
+    row, col = row[mask], col[mask]
+    A = torch.sparse_coo_tensor(
+        torch.stack([row, col]), torch.ones(len(row), device=device), (num_nodes, num_nodes)
+    ).coalesce()
+    A = A + A.t()
+    A = (A > 0).float()
+    idx = torch.arange(num_nodes, device=device)
+    self_loop = torch.sparse_coo_tensor(
+        torch.stack([idx, idx]), torch.ones(num_nodes, device=device), (num_nodes, num_nodes)
+    )
+    A = (A + self_loop).coalesce()
+    deg = torch.sparse.sum(A, dim=1).to_dense()
+    deg_inv_sqrt = deg.pow(-0.5)
+    deg_inv_sqrt[torch.isinf(deg_inv_sqrt)] = 0
+    D = torch.sparse_coo_tensor(torch.stack([idx, idx]), deg_inv_sqrt, (num_nodes, num_nodes))
+    return torch.sparse.mm(torch.sparse.mm(D, A), D).coalesce()
+
+class GCNLayer(nn.Module):
+    def __init__(self, in_dim, out_dim):
         super().__init__()
-        self.convs = nn.ModuleList()
-        self.convs.append(LSGATConv(in_c, hid_c, heads, True, dropout))
-        for _ in range(num_layers - 2):
-            self.convs.append(LSGATConv(hid_c * heads, hid_c, heads, True, dropout))
-        self.convs.append(LSGATConv(hid_c * heads, out_c, 1, False, dropout))
-        self.dropout = dropout
-        self.lss_list = None
-    
-    def forward(self, x, edge_index):
-        for i, conv in enumerate(self.convs):
-            x = conv(x, edge_index, self.lss_list[i])
-            if i < len(self.convs) - 1:
-                x = F.elu(x)
-                x = F.dropout(x, p=self.dropout, training=self.training)
-        return x
+        self.linear = nn.Linear(in_dim, out_dim, bias=False)
+    def forward(self, x, adj):
+        return torch.sparse.mm(adj, self.linear(x))
 
-# ==========================================
-# 4. 训练（含早停）
-# ==========================================
-def train(model, data, lr, wd, patience=100, max_epochs=1000):
-    opt = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=wd)
-    best_val = 0
-    best_test = 0
-    bad = 0
-    for epoch in range(1, max_epochs + 1):
-        model.train()
-        opt.zero_grad()
-        out = model(data.x, data.edge_index)
-        loss = F.cross_entropy(out[data.train_mask], data.y[data.train_mask])
-        loss.backward()
-        opt.step()
-        
+class GCN(nn.Module):
+    def __init__(self, in_dim, hidden, out_dim):
+        super().__init__()
+        self.conv1 = GCNLayer(in_dim, hidden)
+        self.conv2 = GCNLayer(hidden, out_dim)
+    def forward(self, x, adj):
+        x = F.relu(self.conv1(x, adj))
+        x = F.dropout(x, p=0.5, training=self.training)
+        return self.conv2(x, adj)
+
+class MLP(nn.Module):
+    def __init__(self, in_dim, hidden, out_dim):
+        super().__init__()
+        self.fc1 = nn.Linear(in_dim, hidden)
+        self.fc2 = nn.Linear(hidden, out_dim)
+    def forward(self, x):
+        x = F.relu(self.fc1(x))
+        x = F.dropout(x, p=0.5, training=self.training)
+        return self.fc2(x)
+
+def get_masks(data):
+    """统一取单 split 的 mask；若数据集自带多个 split，取第一个"""
+    if hasattr(data, 'train_mask') and data.train_mask is not None:
+        tm, vm, te = data.train_mask, data.val_mask, data.test_mask
+        if tm.dim() > 1: tm = tm[:, 0]
+        if vm.dim() > 1: vm = vm[:, 0]
+        if te.dim() > 1: te = te[:, 0]
+        return tm, vm, te
+    # 没有 mask 就随机 60/20/20
+    n = data.num_nodes
+    idx = torch.randperm(n)
+    a, b = int(0.6 * n), int(0.8 * n)
+    tm = torch.zeros(n, dtype=torch.bool); tm[idx[:a]] = True
+    vm = torch.zeros(n, dtype=torch.bool); vm[idx[a:b]] = True
+    te = torch.zeros(n, dtype=torch.bool); te[idx[b:]] = True
+    return tm, vm, te
+
+def train_eval(model_type, data, adj_norm, masks, num_classes, seed):
+    torch.manual_seed(seed); np.random.seed(seed)
+    tm, vm, te = masks
+    in_dim = data.x.shape[1]
+    hidden = 64
+    if model_type == 'gcn':
+        model = GCN(in_dim, hidden, num_classes).to(device)
+    else:
+        model = MLP(in_dim, hidden, num_classes).to(device)
+    opt = torch.optim.Adam(model.parameters(), lr=0.01, weight_decay=5e-4)
+    x, y = data.x, data.y
+    best_val, best_test = 0.0, 0.0
+    for epoch in range(200):
+        model.train(); opt.zero_grad()
+        out = model(x, adj_norm) if model_type == 'gcn' else model(x)
+        loss = F.cross_entropy(out[tm], y[tm])
+        loss.backward(); opt.step()
         model.eval()
         with torch.no_grad():
-            pred = model(data.x, data.edge_index).argmax(dim=1)
-            val = (pred[data.val_mask] == data.y[data.val_mask]).float().mean().item()
-            if val > best_val:
-                best_val = val
-                best_test = (pred[data.test_mask] == data.y[data.test_mask]).float().mean().item()
-                bad = 0
-            else:
-                bad += 1
-        if bad >= patience:
-            break
-    return best_val, best_test
+            out = model(x, adj_norm) if model_type == 'gcn' else model(x)
+            val_acc = (out[vm].argmax(1) == y[vm]).float().mean().item()
+            if val_acc > best_val:
+                best_val = val_acc
+                best_test = (out[te].argmax(1) == y[te]).float().mean().item()
+    return best_test
 
-# ==========================================
-# 5. 跑实验：30 层，两组 β
-# ==========================================
-if __name__ == '__main__':
-    NUM_LAYERS = 30
-    HIDDEN = 64
-    HEADS = 8
-    LR = 0.005
-    WD = 5e-4
-    DROPOUT = 0.5
-    
-    print(f"\n🚀 LSGAT 纯复现 (30 层, HIDDEN={HIDDEN}, HEADS={HEADS}, LR={LR}, DROPOUT={DROPOUT})")
-    print(f"   早停: patience=100, 最大epochs=1000\n")
-    
-    for beta in [0.2, 0.6]:
-        print(f"📊 测试 β={beta} ...")
-        lss = compute_lss(data.edge_index, data.num_nodes, NUM_LAYERS, beta=beta)
-        model = LSGAT(dataset.num_features, HIDDEN, dataset.num_classes, NUM_LAYERS, HEADS, DROPOUT).to(device)
-        model.lss_list = lss
-        val, test = train(model, data, lr=LR, wd=WD)
-        print(f"  -> 验证集: {val*100:.2f}% | 测试集: {test*100:.2f}%\n")
-    
-    print("✅ 完成。原论文30层Cora参考值：73.5%")
+# ============================================================
+# 第 3 步：加载数据集
+# ============================================================
+print("\n加载数据集...")
+datasets = {}
+datasets['Cora'] = Planetoid(root='/tmp/Cora', name='Cora')[0]
+datasets['Amazon-Photo'] = Amazon(root='/tmp/Amazon', name='Photo')[0]
+datasets['Chameleon'] = WikipediaNetwork(root='/tmp/Wiki', name='chameleon')[0]
+datasets['Roman-Empire'] = HeterophilousGraphDataset(root='/tmp/Hetero', name='Roman-empire')[0]
+
+# ============================================================
+# 第 4 步：逐个数据集跑实验
+# ============================================================
+results = []
+for name, data in datasets.items():
+    print(f"\n{'='*50}\n{name}\n{'='*50}")
+    data = data.to(device)
+
+    # 清理边
+    data.edge_index = to_undirected(data.edge_index)
+    data.edge_index, _ = remove_self_loops(data.edge_index)
+
+    # 特征处理
+    if data.x.is_sparse:
+        data.x = data.x.to_dense()
+    data.x = data.x.float()
+    data.x = torch.nan_to_num(data.x)
+
+    num_classes = int(data.y.max().item()) + 1
+    num_nodes = data.num_nodes
+
+    # 条件数
+    print("计算条件数...")
+    kappa = compute_condition_number(data.edge_index, num_nodes)
+    print(f"  kappa = {kappa:.4f}")
+
+    # 邻接矩阵
+    adj_norm = get_adj_norm_torch(data.edge_index, num_nodes, device)
+
+    # masks
+    tm, vm, te = get_masks(data)
+    tm, vm, te = tm.to(device), vm.to(device), te.to(device)
+
+    # 3 个种子
+    gcn_accs, mlp_accs = [], []
+    for seed in [0, 1, 2]:
+        gcn_acc = train_eval('gcn', data, adj_norm, (tm, vm, te), num_classes, seed)
+        mlp_acc = train_eval('mlp', data, adj_norm, (tm, vm, te), num_classes, seed)
+        gcn_accs.append(gcn_acc); mlp_accs.append(mlp_acc)
+        print(f"  seed={seed}: GCN={gcn_acc:.4f}, MLP={mlp_acc:.4f}")
+
+    gcn_mean = float(np.mean(gcn_accs))
+    mlp_mean = float(np.mean(mlp_accs))
+    gain = gcn_mean - mlp_mean
+    results.append((name, kappa, gcn_mean, mlp_mean, gain))
+    print(f"  GCN mean={gcn_mean:.4f}, MLP mean={mlp_mean:.4f}, Gain={gain:+.4f}")
+
+# ============================================================
+# 第 5 步：画散点图
+# ============================================================
+fig, ax = plt.subplots(figsize=(8, 6))
+for name, kappa, gcn, mlp, gain in results:
+    ax.scatter(kappa, gain, s=120)
+    ax.annotate(name, (kappa, gain), textcoords="offset points", xytext=(6, 6), fontsize=10)
+ax.axhline(0, color='gray', linestyle='--', alpha=0.6)
+ax.set_xlabel('Condition Number κ(Â)')
+ax.set_ylabel('GCN − MLP (test accuracy gain)')
+ax.set_title('Pre-experiment: Condition Number vs. GCN Relative Gain')
+plt.tight_layout()
+plt.savefig('/tmp/pre_exp.png', dpi=150)
+plt.show()
+
+# 汇总表
+print("\n\n=== 结果汇总 ===")
+print(f"{'Dataset':15s} {'κ':>10s} {'GCN':>8s} {'MLP':>8s} {'Gain':>10s}")
+for name, kappa, gcn, mlp, gain in results:
+    print(f"{name:15s} {kappa:10.3f} {gcn:8.4f} {mlp:8.4f} {gain:+10.4f}")
