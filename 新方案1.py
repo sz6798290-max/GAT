@@ -4,7 +4,6 @@
 # ============================================================
 
 # 第 1 步：安装依赖（约 1-2 分钟）
-!pip install torch_geometric -q
 
 import torch
 import torch.nn as nn
