@@ -46,6 +46,21 @@ def build_adj(edge_index, num_nodes, device):
     D = torch.sparse_coo_tensor(torch.stack([idx, idx]), deg_inv_sqrt, (num_nodes, num_nodes))
     return torch.sparse.mm(torch.sparse.mm(D, A), D).coalesce().to(device)
 
+def ensure_masks(data):
+    """如果没有 train_mask，就随机生成 60/20/20 的划分"""
+    if hasattr(data, 'train_mask') and data.train_mask is not None:
+        return
+    n = data.num_nodes
+    perm = torch.randperm(n)
+    train_end = int(0.6 * n)
+    val_end = int(0.8 * n)
+    data.train_mask = torch.zeros(n, dtype=torch.bool)
+    data.val_mask = torch.zeros(n, dtype=torch.bool)
+    data.test_mask = torch.zeros(n, dtype=torch.bool)
+    data.train_mask[perm[:train_end]] = True
+    data.val_mask[perm[train_end:val_end]] = True
+    data.test_mask[perm[val_end:]] = True
+
 def train_gcn(data, adj, num_classes, seed):
     torch.manual_seed(seed)
     model = SimpleGCN(data.x.shape[1], 64, num_classes).to(device)
@@ -68,7 +83,7 @@ def train_gcn(data, adj, num_classes, seed):
     return best_test
 
 # ============================================================
-# 3. 加载数据集（Texas 已修正）
+# 3. 加载数据集
 # ============================================================
 datasets_dict = {
     'Cora': Planetoid(root='/tmp/Cora', name='Cora')[0],
@@ -76,7 +91,7 @@ datasets_dict = {
     'Amazon-Photo': Amazon(root='/tmp/Amazon', name='Photo')[0],
     'Chameleon': WikipediaNetwork(root='/tmp/Wiki', name='chameleon')[0],
     'Squirrel': WikipediaNetwork(root='/tmp/Wiki', name='squirrel')[0],
-    'Texas': WebKB(root='/tmp/WebKB', name='Texas')[0],  # 修正
+    'Texas': WebKB(root='/tmp/WebKB', name='Texas')[0],
 }
 
 results = []
@@ -87,6 +102,8 @@ for name, data in datasets_dict.items():
     data.edge_index, _ = remove_self_loops(data.edge_index)
     if data.x.is_sparse: data.x = data.x.to_dense()
     data.x = torch.nan_to_num(data.x).float()
+
+    ensure_masks(data)  # Amazon-Photo 会在这里补上 mask
 
     H_deg = degree_entropy(data.edge_index, data.num_nodes)
     adj = build_adj(data.edge_index, data.num_nodes, device)
@@ -107,3 +124,8 @@ ax.set_ylabel('GCN Test Accuracy')
 ax.set_title('Degree Entropy vs. GCN Accuracy')
 plt.tight_layout()
 plt.show()
+
+print("\n=== 结果汇总 ===")
+print(f"{'Dataset':15s} {'H_deg':>10s} {'GCN Acc':>10s}")
+for name, H, acc in results:
+    print(f"{name:15s} {H:10.4f} {acc:10.4f}")
