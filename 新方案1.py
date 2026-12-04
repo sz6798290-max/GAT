@@ -1,17 +1,16 @@
 # ============================================================
-# 预实验：条件数能否预判 GCN 在节点分类上的相对增益？
-# 在 Colab 中直接运行（建议开启 GPU：Runtime -> Change runtime type -> T4 GPU）
+# 预实验：Fiedler 值能否预判 GCN 在节点分类上的相对增益？
+# 说明：torch_geometric 已安装，无需再 pip install
+# 如果在 notebook cell 里首次运行，可先执行：!pip install torch_geometric -q
 # ============================================================
-
-# 第 1 步：安装依赖（约 1-2 分钟）
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import numpy as np
 import scipy.sparse as sp
-from scipy.sparse.linalg import eigsh
 import matplotlib.pyplot as plt
+import time
 
 from torch_geometric.datasets import Planetoid, Amazon, WikipediaNetwork, HeterophilousGraphDataset
 from torch_geometric.utils import to_undirected, remove_self_loops
@@ -20,31 +19,37 @@ device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 print(f'Using device: {device}')
 
 # ============================================================
-# 第 2 步：定义工具函数
+# 工具函数：计算 Fiedler 值
 # ============================================================
-
-def compute_condition_number(edge_index, num_nodes):
-    """计算对称归一化邻接矩阵的谱条件数：lambda_max / |lambda_min_nonzero|"""
+def compute_fiedler(edge_index, num_nodes, dense_threshold=10000):
+    """归一化拉普拉斯 L = I - Â 的 Fiedler 值（第二小特征值）。
+    小图用稠密分解（绝对稳定），大图用 lobpcg。
+    Fiedler 越大 => 传播越均匀 => GCN 相对增益预期越大。
+    """
     row, col = edge_index.cpu().numpy()
     A = sp.coo_matrix((np.ones(len(row)), (row, col)), shape=(num_nodes, num_nodes))
     A = A + A.T
-    A = (A > 0).astype(np.float64)
-    A = A + sp.eye(num_nodes)  # 加自环
+    A = (A > 0).astype(np.float64) + sp.eye(num_nodes)
     deg = np.array(A.sum(1)).flatten()
-    D = sp.diags(1.0 / np.sqrt(deg))
-    A_norm = (D @ A @ D).tocsc()
+    D_inv_sqrt = sp.diags(1.0 / np.sqrt(deg))
+    L = sp.eye(num_nodes) - D_inv_sqrt @ A @ D_inv_sqrt
+    L = (L + L.T) / 2  # 强制对称
 
-    # 求最小模非零特征值：用 shift-invert 靠近 0
-    try:
-        vals = eigsh(A_norm, k=6, sigma=1e-3, which='LM', return_eigenvectors=False)
-    except Exception as e:
-        print(f"  shift-invert 失败({e})，回退到 which='SM'")
-        vals = eigsh(A_norm, k=6, which='SM', return_eigenvectors=False, maxiter=5000)
+    t0 = time.time()
+    if num_nodes <= dense_threshold:
+        vals = np.linalg.eigvalsh(L.toarray())
+        vals = np.sort(vals)
+        fiedler = float(vals[1])
+    else:
+        from scipy.sparse.linalg import lobpcg
+        X = np.random.randn(num_nodes, 4)
+        vals, _ = lobpcg(L.tocsr(), X, largest=False, maxiter=1000, tol=1e-6)
+        vals = np.sort(vals)
+        fiedler = float(vals[1])
+    elapsed = time.time() - t0
+    print(f"  Fiedler 计算耗时: {elapsed:.2f}s")
+    return fiedler
 
-    abs_vals = np.abs(vals)
-    nonzero = abs_vals[abs_vals > 1e-6]
-    lam_min = np.min(nonzero) if len(nonzero) > 0 else 1.0
-    return 1.0 / lam_min  # lambda_max = 1（连通图）
 
 def get_adj_norm_torch(edge_index, num_nodes, device):
     """构建 torch 稀疏归一化邻接矩阵"""
@@ -67,6 +72,10 @@ def get_adj_norm_torch(edge_index, num_nodes, device):
     D = torch.sparse_coo_tensor(torch.stack([idx, idx]), deg_inv_sqrt, (num_nodes, num_nodes))
     return torch.sparse.mm(torch.sparse.mm(D, A), D).coalesce()
 
+
+# ============================================================
+# 模型
+# ============================================================
 class GCNLayer(nn.Module):
     def __init__(self, in_dim, out_dim):
         super().__init__()
@@ -94,6 +103,7 @@ class MLP(nn.Module):
         x = F.dropout(x, p=0.5, training=self.training)
         return self.fc2(x)
 
+
 def get_masks(data):
     """统一取单 split 的 mask；若数据集自带多个 split，取第一个"""
     if hasattr(data, 'train_mask') and data.train_mask is not None:
@@ -102,7 +112,6 @@ def get_masks(data):
         if vm.dim() > 1: vm = vm[:, 0]
         if te.dim() > 1: te = te[:, 0]
         return tm, vm, te
-    # 没有 mask 就随机 60/20/20
     n = data.num_nodes
     idx = torch.randperm(n)
     a, b = int(0.6 * n), int(0.8 * n)
@@ -110,6 +119,7 @@ def get_masks(data):
     vm = torch.zeros(n, dtype=torch.bool); vm[idx[a:b]] = True
     te = torch.zeros(n, dtype=torch.bool); te[idx[b:]] = True
     return tm, vm, te
+
 
 def train_eval(model_type, data, adj_norm, masks, num_classes, seed):
     torch.manual_seed(seed); np.random.seed(seed)
@@ -137,8 +147,9 @@ def train_eval(model_type, data, adj_norm, masks, num_classes, seed):
                 best_test = (out[te].argmax(1) == y[te]).float().mean().item()
     return best_test
 
+
 # ============================================================
-# 第 3 步：加载数据集
+# 加载数据集
 # ============================================================
 print("\n加载数据集...")
 datasets = {}
@@ -146,20 +157,20 @@ datasets['Cora'] = Planetoid(root='/tmp/Cora', name='Cora')[0]
 datasets['Amazon-Photo'] = Amazon(root='/tmp/Amazon', name='Photo')[0]
 datasets['Chameleon'] = WikipediaNetwork(root='/tmp/Wiki', name='chameleon')[0]
 datasets['Roman-Empire'] = HeterophilousGraphDataset(root='/tmp/Hetero', name='Roman-empire')[0]
+# 如果 Roman-Empire 的 Fiedler 计算太慢，注释掉上面这行，换成下面这行：
+# datasets['Texas'] = HeterophilousGraphDataset(root='/tmp/Hetero', name='Texas')[0]
 
 # ============================================================
-# 第 4 步：逐个数据集跑实验
+# 主循环
 # ============================================================
 results = []
 for name, data in datasets.items():
     print(f"\n{'='*50}\n{name}\n{'='*50}")
     data = data.to(device)
 
-    # 清理边
     data.edge_index = to_undirected(data.edge_index)
     data.edge_index, _ = remove_self_loops(data.edge_index)
 
-    # 特征处理
     if data.x.is_sparse:
         data.x = data.x.to_dense()
     data.x = data.x.float()
@@ -168,19 +179,15 @@ for name, data in datasets.items():
     num_classes = int(data.y.max().item()) + 1
     num_nodes = data.num_nodes
 
-    # 条件数
-    print("计算条件数...")
-    kappa = compute_condition_number(data.edge_index, num_nodes)
-    print(f"  kappa = {kappa:.4f}")
+    print("计算 Fiedler 值...")
+    fiedler = compute_fiedler(data.edge_index, num_nodes)
+    print(f"  Fiedler = {fiedler:.6f}")
 
-    # 邻接矩阵
     adj_norm = get_adj_norm_torch(data.edge_index, num_nodes, device)
 
-    # masks
     tm, vm, te = get_masks(data)
     tm, vm, te = tm.to(device), vm.to(device), te.to(device)
 
-    # 3 个种子
     gcn_accs, mlp_accs = [], []
     for seed in [0, 1, 2]:
         gcn_acc = train_eval('gcn', data, adj_norm, (tm, vm, te), num_classes, seed)
@@ -191,26 +198,28 @@ for name, data in datasets.items():
     gcn_mean = float(np.mean(gcn_accs))
     mlp_mean = float(np.mean(mlp_accs))
     gain = gcn_mean - mlp_mean
-    results.append((name, kappa, gcn_mean, mlp_mean, gain))
+    results.append((name, fiedler, gcn_mean, mlp_mean, gain))
     print(f"  GCN mean={gcn_mean:.4f}, MLP mean={mlp_mean:.4f}, Gain={gain:+.4f}")
 
 # ============================================================
-# 第 5 步：画散点图
+# 画散点图
 # ============================================================
 fig, ax = plt.subplots(figsize=(8, 6))
-for name, kappa, gcn, mlp, gain in results:
-    ax.scatter(kappa, gain, s=120)
-    ax.annotate(name, (kappa, gain), textcoords="offset points", xytext=(6, 6), fontsize=10)
+for name, fiedler, gcn, mlp, gain in results:
+    ax.scatter(fiedler, gain, s=120)
+    ax.annotate(name, (fiedler, gain), textcoords="offset points", xytext=(6, 6), fontsize=10)
 ax.axhline(0, color='gray', linestyle='--', alpha=0.6)
-ax.set_xlabel('Condition Number κ(Â)')
+ax.set_xlabel('Fiedler value of normalized Laplacian')
 ax.set_ylabel('GCN − MLP (test accuracy gain)')
-ax.set_title('Pre-experiment: Condition Number vs. GCN Relative Gain')
+ax.set_title('Pre-experiment: Fiedler Value vs. GCN Relative Gain')
 plt.tight_layout()
-plt.savefig('/tmp/pre_exp.png', dpi=150)
+plt.savefig('/tmp/pre_exp_fiedler.png', dpi=150)
 plt.show()
 
+# ============================================================
 # 汇总表
+# ============================================================
 print("\n\n=== 结果汇总 ===")
-print(f"{'Dataset':15s} {'κ':>10s} {'GCN':>8s} {'MLP':>8s} {'Gain':>10s}")
-for name, kappa, gcn, mlp, gain in results:
-    print(f"{name:15s} {kappa:10.3f} {gcn:8.4f} {mlp:8.4f} {gain:+10.4f}")
+print(f"{'Dataset':15s} {'Fiedler':>10s} {'GCN':>8s} {'MLP':>8s} {'Gain':>10s}")
+for name, fiedler, gcn, mlp, gain in results:
+    print(f"{name:15s} {fiedler:10.6f} {gcn:8.4f} {mlp:8.4f} {gain:+10.4f}")
