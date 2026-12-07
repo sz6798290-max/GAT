@@ -2,130 +2,176 @@ import torch
 import torch.nn.functional as F
 import numpy as np
 import matplotlib.pyplot as plt
-from torch_geometric.datasets import Planetoid, Amazon, WikipediaNetwork, WebKB
+from torch_geometric.datasets import Planetoid
+from torch_geometric.nn import GCNConv
 from torch_geometric.utils import to_undirected, remove_self_loops
 
 device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 print(f'Using device: {device}')
 
 # ============================================================
-# 1. 度分布熵（纯计数，零风险）
+# 加载 Cora
 # ============================================================
-def degree_entropy(edge_index, num_nodes):
-    row, _ = edge_index.cpu()
-    deg = np.bincount(row.numpy(), minlength=num_nodes)
-    counts = np.bincount(deg)
-    probs = counts[counts > 0] / num_nodes
-    return float(-np.sum(probs * np.log(probs)))
+data = Planetoid(root='/tmp/Cora', name='Cora')[0].to(device)
+data.edge_index = to_undirected(data.edge_index)
+data.edge_index, _ = remove_self_loops(data.edge_index)
+if data.x.is_sparse:
+    data.x = data.x.to_dense()
+data.x = data.x.float()
+num_classes = int(data.y.max()) + 1
+print(f'Cora: {data.num_nodes} nodes, {data.num_edges} edges, {num_classes} classes')
 
 # ============================================================
-# 2. 极简 GCN
+# 模型定义
 # ============================================================
-class SimpleGCN(torch.nn.Module):
-    def __init__(self, in_dim, hidden, out_dim):
+class ResidualGCN(torch.nn.Module):
+    """残差 GCN: h = h + ReLU(GCNConv(h))"""
+    def __init__(self, in_dim, hidden, out_dim, n_layers):
         super().__init__()
-        self.lin1 = torch.nn.Linear(in_dim, hidden)
-        self.lin2 = torch.nn.Linear(hidden, out_dim)
-    def forward(self, x, adj):
-        x = F.relu(torch.sparse.mm(adj, self.lin1(x)))
-        x = F.dropout(x, p=0.5, training=self.training)
-        return torch.sparse.mm(adj, self.lin2(x))
+        self.input_proj = torch.nn.Linear(in_dim, hidden)
+        self.convs = torch.nn.ModuleList([GCNConv(hidden, hidden) for _ in range(n_layers - 1)])
+        self.out_proj = torch.nn.Linear(hidden, out_dim)
+    def forward(self, x, edge_index, return_layers=False):
+        h = self.input_proj(x)
+        layers = [h.detach().cpu()]
+        for conv in self.convs:
+            h_new = F.relu(conv(h, edge_index))
+            h = h + h_new
+            layers.append(h.detach().cpu())
+        out = self.out_proj(h)
+        return (out, layers) if return_layers else out
 
-def build_adj(edge_index, num_nodes, device):
-    row, col = edge_index.cpu()
-    mask = row != col
-    row, col = row[mask], col[mask]
-    A = torch.sparse_coo_tensor(torch.stack([row, col]), torch.ones(len(row)), (num_nodes, num_nodes)).coalesce()
-    A = A + A.t()
-    idx = torch.arange(num_nodes)
-    self_loop = torch.sparse_coo_tensor(torch.stack([idx, idx]), torch.ones(num_nodes), (num_nodes, num_nodes))
-    A = (A + self_loop).coalesce()
-    deg = torch.sparse.sum(A, dim=1).to_dense()
-    deg_inv_sqrt = deg.pow(-0.5)
-    deg_inv_sqrt[torch.isinf(deg_inv_sqrt)] = 0
-    D = torch.sparse_coo_tensor(torch.stack([idx, idx]), deg_inv_sqrt, (num_nodes, num_nodes))
-    return torch.sparse.mm(torch.sparse.mm(D, A), D).coalesce().to(device)
+class PlainGCN(torch.nn.Module):
+    """无残差 GCN: h = ReLU(GCNConv(h))"""
+    def __init__(self, in_dim, hidden, out_dim, n_layers):
+        super().__init__()
+        self.input_proj = torch.nn.Linear(in_dim, hidden)
+        self.convs = torch.nn.ModuleList([GCNConv(hidden, hidden) for _ in range(n_layers - 1)])
+        self.out_proj = torch.nn.Linear(hidden, out_dim)
+    def forward(self, x, edge_index, return_layers=False):
+        h = self.input_proj(x)
+        layers = [h.detach().cpu()]
+        for conv in self.convs:
+            h = F.relu(conv(h, edge_index))
+            layers.append(h.detach().cpu())
+        out = self.out_proj(h)
+        return (out, layers) if return_layers else out
 
-def ensure_masks(data):
-    """如果没有 train_mask，就随机生成 60/20/20 的划分"""
-    if hasattr(data, 'train_mask') and data.train_mask is not None:
-        return
-    n = data.num_nodes
-    perm = torch.randperm(n)
-    train_end = int(0.6 * n)
-    val_end = int(0.8 * n)
-    data.train_mask = torch.zeros(n, dtype=torch.bool)
-    data.val_mask = torch.zeros(n, dtype=torch.bool)
-    data.test_mask = torch.zeros(n, dtype=torch.bool)
-    data.train_mask[perm[:train_end]] = True
-    data.val_mask[perm[train_end:val_end]] = True
-    data.test_mask[perm[val_end:]] = True
+# ============================================================
+# 指标计算
+# ============================================================
+def compute_d_eff(layers):
+    """D_eff = 累积 sum(||H_l - H_{l-1}||_F / ||H_0||_F)"""
+    H0_norm = layers[0].norm().item() + 1e-12
+    deltas = []
+    for l in range(1, len(layers)):
+        diff = (layers[l] - layers[l-1]).norm().item()
+        deltas.append(diff / H0_norm)
+    return np.array(deltas), np.cumsum(deltas)
 
-def train_gcn(data, adj, num_classes, seed):
-    torch.manual_seed(seed)
-    model = SimpleGCN(data.x.shape[1], 64, num_classes).to(device)
-    opt = torch.optim.Adam(model.parameters(), lr=0.01, weight_decay=5e-4)
-    tm, vm, te = data.train_mask, data.val_mask, data.test_mask
-    if tm.dim() > 1: tm, vm, te = tm[:, 0], vm[:, 0], te[:, 0]
-    best_val, best_test = 0, 0
-    for _ in range(200):
-        model.train(); opt.zero_grad()
-        out = model(data.x, adj)
-        F.cross_entropy(out[tm], data.y[tm]).backward()
+def linear_cka(X, Y):
+    """线性 CKA，X,Y 为 (N, d) 的 CPU tensor"""
+    X = X - X.mean(dim=0, keepdim=True)
+    Y = Y - Y.mean(dim=0, keepdim=True)
+    XtX = X.T @ X
+    YtY = Y.T @ Y
+    XtY = X.T @ Y
+    num = (XtY ** 2).sum()
+    denom = (XtX ** 2).sum().sqrt() * (YtY ** 2).sum().sqrt() + 1e-12
+    return (num / denom).item()
+
+# ============================================================
+# 训练函数
+# ============================================================
+def train_model(model, data, epochs=200, lr=0.01, wd=5e-4):
+    opt = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=wd)
+    tm = data.train_mask
+    for epoch in range(epochs):
+        model.train()
+        opt.zero_grad()
+        out = model(data.x, data.edge_index)
+        loss = F.cross_entropy(out[tm], data.y[tm])
+        loss.backward()
         opt.step()
-        model.eval()
-        with torch.no_grad():
-            out = model(data.x, adj)
-            val_acc = (out[vm].argmax(1) == data.y[vm]).float().mean().item()
-            if val_acc > best_val:
-                best_val = val_acc
-                best_test = (out[te].argmax(1) == data.y[te]).float().mean().item()
-    return best_test
+    model.eval()
+    with torch.no_grad():
+        out = model(data.x, data.edge_index)
+        tm = data.train_mask
+        te = data.test_mask
+        train_acc = (out[tm].argmax(1) == data.y[tm]).float().mean().item()
+        test_acc = (out[te].argmax(1) == data.y[te]).float().mean().item()
+    return train_acc, test_acc
 
 # ============================================================
-# 3. 加载数据集
+# 跑实验
 # ============================================================
-datasets_dict = {
-    'Cora': Planetoid(root='/tmp/Cora', name='Cora')[0],
-    'CiteSeer': Planetoid(root='/tmp/CiteSeer', name='CiteSeer')[0],
-    'Amazon-Photo': Amazon(root='/tmp/Amazon', name='Photo')[0],
-    'Chameleon': WikipediaNetwork(root='/tmp/Wiki', name='chameleon')[0],
-    'Squirrel': WikipediaNetwork(root='/tmp/Wiki', name='squirrel')[0],
-    'Texas': WebKB(root='/tmp/WebKB', name='Texas')[0],
-}
+N_LAYERS = 16
 
-results = []
-for name, data in datasets_dict.items():
-    print(f"\n{name}...")
-    data = data.to(device)
-    data.edge_index = to_undirected(data.edge_index)
-    data.edge_index, _ = remove_self_loops(data.edge_index)
-    if data.x.is_sparse: data.x = data.x.to_dense()
-    data.x = torch.nan_to_num(data.x).float()
+print('\n训练 16 层残差 GCN ...')
+torch.manual_seed(0)
+res_model = ResidualGCN(data.x.shape[1], 64, num_classes, N_LAYERS).to(device)
+res_train_acc, res_test_acc = train_model(res_model, data)
+print(f'  残差 GCN: train_acc={res_train_acc:.4f}, test_acc={res_test_acc:.4f}')
 
-    ensure_masks(data)  # Amazon-Photo 会在这里补上 mask
+with torch.no_grad():
+    _, res_layers = res_model(data.x, data.edge_index, return_layers=True)
+res_deltas, res_deff = compute_d_eff(res_layers)
+res_cka = [linear_cka(res_layers[l], res_layers[l-1]) for l in range(1, len(res_layers))]
 
-    H_deg = degree_entropy(data.edge_index, data.num_nodes)
-    adj = build_adj(data.edge_index, data.num_nodes, device)
-    acc = np.mean([train_gcn(data, adj, int(data.y.max())+1, s) for s in [0,1,2]])
+print('\n训练 16 层无残差 GCN ...')
+torch.manual_seed(0)
+plain_model = PlainGCN(data.x.shape[1], 64, num_classes, N_LAYERS).to(device)
+plain_train_acc, plain_test_acc = train_model(plain_model, data)
+print(f'  无残差 GCN: train_acc={plain_train_acc:.4f}, test_acc={plain_test_acc:.4f}')
 
-    results.append((name, H_deg, acc))
-    print(f"  H_deg={H_deg:.4f}, Acc={acc:.4f}")
+with torch.no_grad():
+    _, plain_layers = plain_model(data.x, data.edge_index, return_layers=True)
+plain_deltas, plain_deff = compute_d_eff(plain_layers)
+plain_cka = [linear_cka(plain_layers[l], plain_layers[l-1]) for l in range(1, len(plain_layers))]
 
 # ============================================================
-# 4. 散点图
+# 打印逐层数值
 # ============================================================
-fig, ax = plt.subplots(figsize=(8, 6))
-for name, H, acc in results:
-    ax.scatter(H, acc, s=120)
-    ax.annotate(name, (H, acc), textcoords="offset points", xytext=(6, 6), fontsize=10)
-ax.set_xlabel('Degree Distribution Entropy')
-ax.set_ylabel('GCN Test Accuracy')
-ax.set_title('Degree Entropy vs. GCN Accuracy')
+print('\n=== 残差 GCN 逐层 ===')
+print(f"{'Layer':>6} {'delta_l':>10} {'D_eff':>10} {'CKA':>10}")
+for l in range(len(res_deltas)):
+    cka_l = res_cka[l-1] if l > 0 else float('nan')
+    print(f"{l+1:>6} {res_deltas[l]:>10.4f} {res_deff[l]:>10.4f} {cka_l:>10.4f}")
+
+# ============================================================
+# 画图
+# ============================================================
+fig, axes = plt.subplots(1, 3, figsize=(18, 5))
+
+layers_x = range(1, N_LAYERS + 1)
+
+axes[0].plot(layers_x, res_deff, 'b-o', label='Residual GCN', markersize=5)
+axes[0].plot(layers_x, plain_deff, 'r-s', label='Plain GCN', markersize=5)
+axes[0].set_xlabel('Layer')
+axes[0].set_ylabel('$D_{eff}$ (cumulative)')
+axes[0].set_title('$D_{eff}$: Residual vs Plain')
+axes[0].legend()
+axes[0].grid(alpha=0.3)
+
+axes[1].bar([l - 0.2 for l in layers_x], res_deltas, width=0.4, color='b', alpha=0.7, label='Residual')
+axes[1].bar([l + 0.2 for l in layers_x], plain_deltas, width=0.4, color='r', alpha=0.7, label='Plain')
+axes[1].set_xlabel('Layer')
+axes[1].set_ylabel('$\\delta_l$ (per-layer change)')
+axes[1].set_title('Per-layer change $\\delta_l$')
+axes[1].legend()
+axes[1].grid(alpha=0.3)
+
+axes[2].plot(layers_x[1:], res_cka, 'b-o', label='Residual GCN', markersize=5)
+axes[2].plot(layers_x[1:], plain_cka, 'r-s', label='Plain GCN', markersize=5)
+axes[2].set_xlabel('Layer')
+axes[2].set_ylabel('CKA(H_l, H_{l-1})')
+axes[2].set_title('Adjacent-layer CKA')
+axes[2].legend()
+axes[2].grid(alpha=0.3)
+axes[2].axhline(0.95, color='gray', linestyle='--', alpha=0.5, label='0.95 threshold')
+
 plt.tight_layout()
+plt.savefig('/tmp/deff_minimal_test.png', dpi=150)
 plt.show()
 
-print("\n=== 结果汇总 ===")
-print(f"{'Dataset':15s} {'H_deg':>10s} {'GCN Acc':>10s}")
-for name, H, acc in results:
-    print(f"{name:15s} {H:10.4f} {acc:10.4f}")
+print('\n图已保存到 /tmp/deff_minimal_test.png')
