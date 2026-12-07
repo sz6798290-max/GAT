@@ -40,34 +40,15 @@ class ResidualGCN(torch.nn.Module):
         out = self.out_proj(h)
         return (out, layers) if return_layers else out
 
-class PlainGCN(torch.nn.Module):
-    def __init__(self, in_dim, hidden, out_dim, n_layers):
-        super().__init__()
-        self.input_proj = torch.nn.Linear(in_dim, hidden)
-        self.convs = torch.nn.ModuleList([GCNConv(hidden, hidden) for _ in range(n_layers - 1)])
-        self.out_proj = torch.nn.Linear(hidden, out_dim)
-    def forward(self, x, edge_index, return_layers=False):
-        h = self.input_proj(x)
-        layers = [h.detach().cpu()]
-        for conv in self.convs:
-            h = F.relu(conv(h, edge_index))
-            layers.append(h.detach().cpu())
-        out = self.out_proj(h)
-        return (out, layers) if return_layers else out
-
 # ============================================================
-# 指标：方向归一化后的 D_eff
+# 指标
 # ============================================================
 def row_normalize(H):
-    """每行（每个节点）L2 归一化"""
     norm = H.norm(dim=1, keepdim=True).clamp(min=1e-12)
     return H / norm
 
-def compute_d_eff(layers, use_normalize=True):
-    """D_eff = 累积 sum(||H_l - H_{l-1}||_F / ||H_0||_F)
-    若 use_normalize=True，先对每层做行归一化，消除幅度膨胀。"""
-    if use_normalize:
-        layers = [row_normalize(h) for h in layers]
+def compute_d_eff(layers):
+    layers = [row_normalize(h) for h in layers]
     H0_norm = layers[0].norm().item() + 1e-12
     deltas = []
     for l in range(1, len(layers)):
@@ -106,77 +87,90 @@ def train_model(model, data, epochs=200, lr=0.01, wd=5e-4):
     return train_acc, test_acc
 
 # ============================================================
-# 跑实验
+# 深度扫描
 # ============================================================
-N_LAYERS = 16
+DEPTHS = [4, 8, 16, 32, 64]
+results = {}
 
-print('\n训练 16 层残差 GCN ...')
-torch.manual_seed(0)
-res_model = ResidualGCN(data.x.shape[1], 64, num_classes, N_LAYERS).to(device)
-res_train_acc, res_test_acc = train_model(res_model, data)
-print(f'  残差 GCN: train_acc={res_train_acc:.4f}, test_acc={res_test_acc:.4f}')
-with torch.no_grad():
-    _, res_layers = res_model(data.x, data.edge_index, return_layers=True)
+for depth in DEPTHS:
+    print(f'\n===== 训练 {depth} 层残差 GCN =====')
+    torch.manual_seed(0)
+    np.random.seed(0)
+    model = ResidualGCN(data.x.shape[1], 64, num_classes, depth).to(device)
+    # 深模型稍微降低学习率，避免发散
+    lr = 0.01 if depth <= 16 else 0.005
+    train_acc, test_acc = train_model(model, data, epochs=200, lr=lr)
+    print(f'  train_acc={train_acc:.4f}, test_acc={test_acc:.4f}')
 
-# 原始（未归一化）和修正（行归一化）两版
-res_deltas_raw, res_deff_raw = compute_d_eff(res_layers, use_normalize=False)
-res_deltas, res_deff = compute_d_eff(res_layers, use_normalize=True)
-res_cka = [linear_cka(res_layers[l], res_layers[l-1]) for l in range(1, len(res_layers))]
+    with torch.no_grad():
+        _, layers = model(data.x, data.edge_index, return_layers=True)
+    deltas, deff = compute_d_eff(layers)
+    cka = [linear_cka(layers[l], layers[l-1]) for l in range(1, len(layers))]
 
-print('\n训练 16 层无残差 GCN ...')
-torch.manual_seed(0)
-plain_model = PlainGCN(data.x.shape[1], 64, num_classes, N_LAYERS).to(device)
-plain_train_acc, plain_test_acc = train_model(plain_model, data)
-print(f'  无残差 GCN: train_acc={plain_train_acc:.4f}, test_acc={plain_test_acc:.4f}')
-with torch.no_grad():
-    _, plain_layers = plain_model(data.x, data.edge_index, return_layers=True)
-
-plain_deltas_raw, plain_deff_raw = compute_d_eff(plain_layers, use_normalize=False)
-plain_deltas, plain_deff = compute_d_eff(plain_layers, use_normalize=True)
-plain_cka = [linear_cka(plain_layers[l], plain_layers[l-1]) for l in range(1, len(plain_layers))]
-
-# ============================================================
-# 打印
-# ============================================================
-print('\n=== 残差 GCN 逐层（修正版：行归一化） ===')
-print(f"{'Layer':>6} {'delta_l':>10} {'D_eff':>10} {'CKA':>10}")
-for l in range(len(res_deltas)):
-    cka_l = res_cka[l-1] if l > 0 else float('nan')
-    print(f"{l+1:>6} {res_deltas[l]:>10.4f} {res_deff[l]:>10.4f} {cka_l:>10.4f}")
+    results[depth] = {
+        'deltas': deltas,
+        'deff': deff,
+        'cka': cka,
+        'train_acc': train_acc,
+        'test_acc': test_acc,
+    }
+    print(f'  Final D_eff = {deff[-1]:.4f}, mean delta = {deltas.mean():.4f}, '
+          f'last5 mean delta = {deltas[-5:].mean():.4f}')
+    print(f'  CKA: min={min(cka):.3f}, mean={np.mean(cka):.3f}, max={max(cka):.3f}')
 
 # ============================================================
-# 画图（x 轴从 1 开始，长度对齐：deltas 有 15 个，对应层 1..15 的变化，累积也是 15 个）
+# 汇总
+# ============================================================
+print('\n\n===== 深度扫描汇总 =====')
+print(f"{'Depth':>6} {'Final D_eff':>14} {'mean δ':>10} {'last5 mean δ':>14} {'CKA mean':>10} {'Test Acc':>10}")
+for depth in DEPTHS:
+    r = results[depth]
+    deltas = r['deltas']
+    print(f"{depth:>6} {r['deff'][-1]:>14.4f} {deltas.mean():>10.4f} "
+          f"{deltas[-5:].mean():>14.4f} {np.mean(r['cka']):>10.4f} {r['test_acc']:>10.4f}")
+
+# ============================================================
+# 画图
 # ============================================================
 fig, axes = plt.subplots(1, 3, figsize=(18, 5))
-layers_x = np.arange(1, len(res_deltas) + 1)  # 15 个点，对应 δ_1..δ_15
 
-axes[0].plot(layers_x, res_deff, 'b-o', label='Residual GCN (normalized)', markersize=5)
-axes[0].plot(layers_x, plain_deff, 'r-s', label='Plain GCN (normalized)', markersize=5)
-axes[0].plot(layers_x, res_deff_raw, 'b--o', alpha=0.4, label='Residual (raw, magnitude-driven)', markersize=4)
-axes[0].set_xlabel('Layer')
-axes[0].set_ylabel('$D_{eff}$ (cumulative)')
-axes[0].set_title('$D_{eff}$: normalized (direction) vs raw (magnitude)')
-axes[0].legend(fontsize=8)
+# 左图：每个深度的最终 D_eff vs 深度
+final_deffs = [results[d]['deff'][-1] for d in DEPTHS]
+axes[0].plot(DEPTHS, final_deffs, 'b-o', markersize=8, linewidth=2)
+axes[0].set_xlabel('Nominal Depth')
+axes[0].set_ylabel('Final $D_{eff}$')
+axes[0].set_title('Final $D_{eff}$ vs Nominal Depth')
+axes[0].set_xscale('log', base=2)
 axes[0].grid(alpha=0.3)
+axes[0].set_xticks(DEPTHS)
+axes[0].set_xticklabels([str(d) for d in DEPTHS])
 
-axes[1].bar(layers_x - 0.2, res_deltas, width=0.4, color='b', alpha=0.7, label='Residual (norm.)')
-axes[1].bar(layers_x + 0.2, plain_deltas, width=0.4, color='r', alpha=0.7, label='Plain (norm.)')
+# 中图：每个深度的逐层 δ_l
+colors = plt.cm.viridis(np.linspace(0, 1, len(DEPTHS)))
+for i, depth in enumerate(DEPTHS):
+    deltas = results[depth]['deltas']
+    x = np.arange(1, len(deltas) + 1)
+    axes[1].plot(x, deltas, '-o', color=colors[i], label=f'{depth}L', markersize=3, alpha=0.8)
 axes[1].set_xlabel('Layer')
-axes[1].set_ylabel('$\\delta_l$ (normalized per-layer change)')
-axes[1].set_title('Per-layer direction change $\\delta_l$')
-axes[1].legend()
+axes[1].set_ylabel('$\\delta_l$ (per-layer direction change)')
+axes[1].set_title('Per-layer $\\delta_l$ for each depth')
+axes[1].legend(fontsize=8, ncol=2)
 axes[1].grid(alpha=0.3)
 
-axes[2].plot(layers_x, res_cka, 'b-o', label='Residual GCN', markersize=5)
-axes[2].plot(layers_x, plain_cka, 'r-s', label='Plain GCN', markersize=5)
-axes[2].axhline(0.95, color='gray', linestyle='--', alpha=0.5)
-axes[2].set_xlabel('Layer')
-axes[2].set_ylabel('CKA(H_l, H_{l-1})')
-axes[2].set_title('Adjacent-layer CKA')
-axes[2].legend()
+# 右图：每个深度的累积 D_eff 曲线（按层数归一化到相同长度不好比，就直接画各自累积）
+for i, depth in enumerate(DEPTHS):
+    deff = results[depth]['deff']
+    x = np.arange(1, len(deff) + 1) / len(deff)  # 归一化到 [0,1] 便于比较形状
+    axes[2].plot(x, deff / deff[-1], '-o', color=colors[i], label=f'{depth}L', markersize=3, alpha=0.8)
+axes[2].set_xlabel('Relative layer position (l / L)')
+axes[2].set_ylabel('$D_{eff}(l) / D_{eff}(L)$ (normalized)')
+axes[2].set_title('Shape of cumulative $D_{eff}$ (normalized)')
+axes[2].legend(fontsize=8, ncol=2)
 axes[2].grid(alpha=0.3)
+# 对角线参考：线性增长
+axes[2].plot([0, 1], [0, 1], 'k--', alpha=0.3, label='Linear (no saturation)')
 
 plt.tight_layout()
-plt.savefig('/tmp/deff_minimal_test.png', dpi=150)
+plt.savefig('/tmp/deff_depth_scan.png', dpi=150)
 plt.show()
-print('\n图已保存到 /tmp/deff_minimal_test.png')
+print('\n图已保存到 /tmp/deff_depth_scan.png')
