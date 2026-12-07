@@ -2,22 +2,36 @@ import torch
 import torch.nn.functional as F
 import numpy as np
 import matplotlib.pyplot as plt
-from torch_geometric.datasets import Planetoid
+from torch_geometric.datasets import WikipediaNetwork
 from torch_geometric.nn import GCNConv
 from torch_geometric.utils import to_undirected, remove_self_loops
 
 device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 print(f'Using device: {device}')
 
-# 加载 Cora
-data = Planetoid(root='/tmp/Cora', name='Cora')[0].to(device)
+# ============================================================
+# 加载 Chameleon（异配图）
+# ============================================================
+data = WikipediaNetwork(root='/tmp/Wiki', name='chameleon')[0].to(device)
 data.edge_index = to_undirected(data.edge_index)
 data.edge_index, _ = remove_self_loops(data.edge_index)
 if data.x.is_sparse:
     data.x = data.x.to_dense()
 data.x = data.x.float()
+data.x = torch.nan_to_num(data.x)
+data.y = data.y.long()
+
+# WikipediaNetwork 默认带多个 split，取第一个
+if data.train_mask.dim() > 1:
+    data.train_mask = data.train_mask[:, 0]
+    data.val_mask = data.val_mask[:, 0]
+    data.test_mask = data.test_mask[:, 0]
+
 num_classes = int(data.y.max()) + 1
-print(f'Cora: {data.num_nodes} nodes, {data.num_edges} edges, {num_classes} classes')
+print(f'Chameleon: {data.num_nodes} nodes, {data.num_edges} edges, '
+      f'{num_classes} classes, feat_dim={data.x.shape[1]}')
+print(f'  train={data.train_mask.sum().item()}, val={data.val_mask.sum().item()}, '
+      f'test={data.test_mask.sum().item()}')
 
 # ============================================================
 # 初始残差 GCN
@@ -60,7 +74,7 @@ def compute_rrc(layers):
 # ============================================================
 # 训练
 # ============================================================
-def train_model(model, data, epochs=200, lr=0.01, wd=5e-4):
+def train_model(model, data, epochs=300, lr=0.01, wd=5e-4):
     opt = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=wd)
     tm = data.train_mask
     for epoch in range(epochs):
@@ -78,7 +92,7 @@ def train_model(model, data, epochs=200, lr=0.01, wd=5e-4):
     return train_acc, test_acc
 
 # ============================================================
-# 深度扫描：只看初始残差
+# 深度扫描
 # ============================================================
 DEPTHS = [4, 8, 16, 32, 64]
 results = {}
@@ -89,7 +103,7 @@ for depth in DEPTHS:
     np.random.seed(0)
     model = InitialResidualGCN(data.x.shape[1], 64, num_classes, depth).to(device)
     lr = 0.01 if depth <= 16 else 0.005
-    train_acc, test_acc = train_model(model, data, epochs=200, lr=lr)
+    train_acc, test_acc = train_model(model, data, epochs=300, lr=lr)
 
     with torch.no_grad():
         _, layers = model(data.x, data.edge_index, return_layers=True)
@@ -107,29 +121,29 @@ for depth in DEPTHS:
 # ============================================================
 # 汇总
 # ============================================================
-print('\n\n===== 初始残差深度扫描汇总 =====')
+print('\n\n===== Chameleon 初始残差深度扫描汇总 =====')
 print(f"{'Depth':>6} {'RRC final':>12} {'last5 mean δ':>14} {'Test Acc':>10}")
 for d in DEPTHS:
     r = results[d]
     print(f"{d:>6} {r['rrc_cum'][-1]:>12.4f} {r['rrc_deltas'][-5:].mean():>14.4f} {r['test_acc']:>10.4f}")
 
 # ============================================================
-# 画图：两条线，一张图
+# 画图
 # ============================================================
 fig, axes = plt.subplots(1, 2, figsize=(14, 5))
 
-# 左图：每个深度的 RRC 累积曲线（按层数）
+# 左图：每个深度的 RRC 累积曲线
 for d in DEPTHS:
     cum = results[d]['rrc_cum']
     x = np.arange(1, len(cum) + 1)
     axes[0].plot(x, cum, '-o', label=f'{d}L', markersize=3, alpha=0.8)
 axes[0].set_xlabel('Layer')
 axes[0].set_ylabel('Cumulative RRC')
-axes[0].set_title('RRC cumulative per depth (Initial Residual)')
+axes[0].set_title('RRC cumulative per depth (Initial Residual, Chameleon)')
 axes[0].legend()
 axes[0].grid(alpha=0.3)
 
-# 右图：最终 RRC vs 深度，和测试准确率 vs 深度
+# 右图：最终 RRC 和测试准确率 vs 深度
 final_rrc = [results[d]['rrc_cum'][-1] for d in DEPTHS]
 test_accs = [results[d]['test_acc'] for d in DEPTHS]
 
@@ -153,6 +167,6 @@ lines2, labels2 = ax3.get_legend_handles_labels()
 ax2.legend(lines1 + lines2, labels1 + labels2, loc='center left')
 
 plt.tight_layout()
-plt.savefig('/tmp/initial_rrc_depth_scan.png', dpi=150)
+plt.savefig('/tmp/chameleon_initial_rrc_scan.png', dpi=150)
 plt.show()
-print('\n图已保存到 /tmp/initial_rrc_depth_scan.png')
+print('\n图已保存到 /tmp/chameleon_initial_rrc_scan.png')
