@@ -25,7 +25,6 @@ print(f'Cora: {data.num_nodes} nodes, {data.num_edges} edges, {num_classes} clas
 # 两个模型
 # ============================================================
 class StandardResidualGCN(torch.nn.Module):
-    """标准残差：每一层加回上一层的表示 h = h + f(h)"""
     def __init__(self, in_dim, hidden, out_dim, n_layers):
         super().__init__()
         self.input_proj = torch.nn.Linear(in_dim, hidden)
@@ -42,7 +41,6 @@ class StandardResidualGCN(torch.nn.Module):
         return (out, layers) if return_layers else out
 
 class InitialResidualGCN(torch.nn.Module):
-    """初始残差：每一层都混合回最初的表示 h = (1-α)·f(h) + α·h0"""
     def __init__(self, in_dim, hidden, out_dim, n_layers, alpha=0.1):
         super().__init__()
         self.alpha = alpha
@@ -61,18 +59,32 @@ class InitialResidualGCN(torch.nn.Module):
         return (out, layers) if return_layers else out
 
 # ============================================================
-# 指标
+# 两个指标
 # ============================================================
 def row_normalize(H):
     norm = H.norm(dim=1, keepdim=True).clamp(min=1e-12)
     return H / norm
 
 def compute_deltas(layers):
+    """原始指标：行归一化后的相邻层变化量"""
     layers = [row_normalize(h) for h in layers]
     H0_norm = layers[0].norm().item() + 1e-12
     deltas = []
     for l in range(1, len(layers)):
         diff = (layers[l] - layers[l-1]).norm().item()
+        deltas.append(diff / H0_norm)
+    return np.array(deltas)
+
+def compute_rrc(layers):
+    """新指标 RRC：去中心化后的相邻层变化量"""
+    centered = []
+    for H in layers:
+        mu = H.mean(dim=0, keepdim=True)
+        centered.append(H - mu)
+    H0_norm = centered[0].norm().item() + 1e-12
+    deltas = []
+    for l in range(1, len(centered)):
+        diff = (centered[l] - centered[l-1]).norm().item()
         deltas.append(diff / H0_norm)
     return np.array(deltas)
 
@@ -120,60 +132,70 @@ for model_name, model_cls in [('Standard', StandardResidualGCN), ('Initial', Ini
         model = model_cls(data.x.shape[1], 64, num_classes, depth).to(device)
         lr = 0.01 if depth <= 32 else 0.005
         train_acc, test_acc = train_model(model, data, epochs=200, lr=lr)
+
         with torch.no_grad():
             _, layers = model(data.x, data.edge_index, return_layers=True)
+
         deltas = compute_deltas(layers)
+        rrc = compute_rrc(layers)
         cka = [linear_cka(layers[l], layers[l-1]) for l in range(1, len(layers))]
+
         results[(model_name, depth)] = {
-            'deltas': deltas, 'cka': cka,
+            'deltas': deltas, 'rrc': rrc, 'cka': cka,
             'train_acc': train_acc, 'test_acc': test_acc
         }
+
         print(f'  train_acc={train_acc:.4f}, test_acc={test_acc:.4f}')
-        print(f'  delta: first5={deltas[:5].mean():.4f}, last5={deltas[-5:].mean():.4f}')
-        print(f'  CKA: first5={np.mean(cka[:5]):.4f}, last5={np.mean(cka[-5:]):.4f}, max={max(cka):.4f}')
+        print(f'  δ (raw)       : first5={deltas[:5].mean():.4f}, last5={deltas[-5:].mean():.4f}')
+        print(f'  RRC (centered): first5={rrc[:5].mean():.4f}, last5={rrc[-5:].mean():.4f}')
+        print(f'  CKA           : first5={np.mean(cka[:5]):.4f}, last5={np.mean(cka[-5:]):.4f}, max={max(cka):.4f}')
 
 # ============================================================
-# 画图：2x2 子图
+# 汇总表：关键对比
 # ============================================================
-fig, axes = plt.subplots(2, 2, figsize=(14, 10))
+print('\n\n================ 汇总 ================')
+print(f"{'Model':>10} {'Depth':>6} {'TestAcc':>8} {'δ last5':>10} {'RRC last5':>10} {'CKA last5':>10}")
+for (mn, d), r in results.items():
+    print(f"{mn:>10} {d:>6} {r['test_acc']:>8.4f} {r['deltas'][-5:].mean():>10.4f} "
+          f"{r['rrc'][-5:].mean():>10.4f} {np.mean(r['cka'][-5:]):>10.4f}")
+
+# 关键诊断：RRC 是否把"崩"和"不崩"分开
+std64 = results[('Standard', 64)]['rrc'][-5:].mean()
+init64 = results[('Initial', 64)]['rrc'][-5:].mean()
+print(f'\n关键对比：64 层 RRC last5')
+print(f'  Standard (崩): {std64:.4f}')
+print(f'  Initial (健): {init64:.4f}')
+print(f'  比值 (Standard / Initial): {std64 / (init64 + 1e-12):.3f}')
+if std64 < init64 / 3:
+    print('  => RRC 成功区分了坍缩与健康深层')
+else:
+    print('  => RRC 区分度不足，需要调整')
+
+# ============================================================
+# 画图
+# ============================================================
+fig, axes = plt.subplots(2, 3, figsize=(18, 10))
 
 for idx, depth in enumerate(DEPTHS):
-    # 左列：逐层 δ_l
-    ax = axes[idx, 0]
-    for model_name, color in [('Standard', 'tab:blue'), ('Initial', 'tab:orange')]:
-        r = results[(model_name, depth)]
-        x = np.arange(1, len(r['deltas']) + 1)
-        ax.plot(x, r['deltas'], '-o', color=color, label=model_name, markersize=3, alpha=0.8)
-    ax.set_xlabel('Layer')
-    ax.set_ylabel('$\\delta_l$ (per-layer direction change)')
-    ax.set_title(f'Per-layer $\\delta_l$, depth={depth}')
-    ax.legend()
-    ax.grid(alpha=0.3)
-
-    # 右列：逐层 CKA
-    ax = axes[idx, 1]
-    for model_name, color in [('Standard', 'tab:blue'), ('Initial', 'tab:orange')]:
-        r = results[(model_name, depth)]
-        x = np.arange(1, len(r['cka']) + 1)
-        ax.plot(x, r['cka'], '-o', color=color, label=model_name, markersize=3, alpha=0.8)
-    ax.axhline(0.95, color='gray', linestyle='--', alpha=0.5, label='0.95')
-    ax.set_xlabel('Layer')
-    ax.set_ylabel('CKA(H_l, H_{l-1})')
-    ax.set_title(f'Adjacent-layer CKA, depth={depth}')
-    ax.set_ylim(0.5, 1.01)
-    ax.legend()
-    ax.grid(alpha=0.3)
+    for col, (metric_name, key) in enumerate([('δ (raw)', 'deltas'),
+                                               ('RRC (centered)', 'rrc'),
+                                               ('CKA', 'cka')]):
+        ax = axes[idx, col]
+        for model_name, color in [('Standard', 'tab:blue'), ('Initial', 'tab:orange')]:
+            r = results[(model_name, depth)]
+            y = r[key]
+            x = np.arange(1, len(y) + 1)
+            ax.plot(x, y, '-o', color=color, label=model_name, markersize=3, alpha=0.8)
+        ax.set_xlabel('Layer')
+        ax.set_ylabel(metric_name)
+        ax.set_title(f'{metric_name}, depth={depth}')
+        ax.legend()
+        ax.grid(alpha=0.3)
+        if key == 'cka':
+            ax.set_ylim(0.5, 1.01)
+            ax.axhline(0.95, color='gray', linestyle='--', alpha=0.5)
 
 plt.tight_layout()
-plt.savefig('/tmp/residual_comparison.png', dpi=150)
+plt.savefig('/tmp/rrc_comparison.png', dpi=150)
 plt.show()
-print('\n图已保存到 /tmp/residual_comparison.png')
-
-# ============================================================
-# 汇总表
-# ============================================================
-print('\n\n===== 汇总 =====')
-print(f"{'Model':>10} {'Depth':>6} {'Train Acc':>10} {'Test Acc':>10} {'δ last5':>10} {'CKA last5':>10}")
-for (mn, d), r in results.items():
-    print(f"{mn:>10} {d:>6} {r['train_acc']:>10.4f} {r['test_acc']:>10.4f} "
-          f"{r['deltas'][-5:].mean():>10.4f} {np.mean(r['cka'][-5:]):>10.4f}")
+print('\n图已保存到 /tmp/rrc_comparison.png')
