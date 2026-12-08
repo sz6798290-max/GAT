@@ -3,184 +3,234 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import matplotlib.pyplot as plt
-from torch_geometric.datasets import Planetoid, WikipediaNetwork
+from torch_geometric.datasets import Planetoid
+from torch_geometric.data import Data
+from torch_geometric.nn import GCNConv
 from torch_geometric.utils import to_undirected, remove_self_loops
 
 device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 print(f'Using device: {device}')
+torch.manual_seed(0); np.random.seed(0)
 
 # ============================================================
-# GCN 层：两种初始化
+# Bergman 编码器 + Calabi diastasis
 # ============================================================
-class GCNLayer(nn.Module):
-    def __init__(self, in_dim, out_dim, init_type='glorot', depth=1):
+class BergmanEncoder(nn.Module):
+    """把节点特征映射到复单位球（Bergman球）。输出 (N,2d)，实部+虚部。"""
+    def __init__(self, in_dim, d_dim=16):
         super().__init__()
-        self.weight = nn.Parameter(torch.empty(in_dim, out_dim))
-        self.bias = nn.Parameter(torch.zeros(out_dim))
-        self.reset_parameters(init_type, depth)
+        self.d_dim = d_dim
+        self.mlp = nn.Sequential(
+            nn.Linear(in_dim, d_dim * 2), nn.ReLU(),
+            nn.Linear(d_dim * 2, d_dim * 2), nn.Tanh()
+        )
+    def forward(self, x):
+        z = self.mlp(x) * 0.9
+        return z[:, :self.d_dim], z[:, self.d_dim:]
 
-    def reset_parameters(self, init_type, depth):
-        fan_in, fan_out = self.weight.shape
-        base_std = np.sqrt(2.0 / (fan_in + fan_out))
-        if init_type == 'glorot':
-            std = base_std
-        elif init_type == 'fp':
-            # 修正：放大方差补偿多层谱收缩，而不是缩小
-            std = base_std * (depth ** 0.25)
-        else:
-            raise ValueError(init_type)
-        nn.init.normal_(self.weight, mean=0.0, std=std)
-        nn.init.zeros_(self.bias)
+def calabi_diastasis(z_re, z_im, edge_index, eps=1e-6):
+    """D(u,v) = 0.5*log((1-|z_u|^2)(1-|z_v|^2) / |1-<z_u,z_v>|^2)"""
+    row, col = edge_index
+    zu_re, zu_im = z_re[row], z_im[row]
+    zv_re, zv_im = z_re[col], z_im[col]
+    norm_u = (zu_re**2 + zu_im**2).sum(-1).clamp(max=1-eps)
+    norm_v = (zv_re**2 + zv_im**2).sum(-1).clamp(max=1-eps)
+    # Hermitian 内积 <z_u, z_v>
+    re = (zu_re*zv_re + zu_im*zv_im).sum(-1)
+    im = (zu_re*zv_im - zu_im*zv_re).sum(-1)
+    denom = ((1-re)**2 + im**2).clamp(min=eps)
+    num = (1-norm_u) * (1-norm_v)
+    return (0.5 * torch.log(num/denom)).clamp(min=0)
 
+def bergman_weights(z_re, z_im, edge_index):
+    return torch.exp(-calabi_diastasis(z_re, z_im, edge_index))
+
+# ============================================================
+# 三种 GCN
+# ============================================================
+class GCNUniform(nn.Module):
+    def __init__(self, in_dim, hidden, out_dim, n_layers=2):
+        super().__init__()
+        self.convs = nn.ModuleList([GCNConv(in_dim, hidden)])
+        for _ in range(n_layers-2):
+            self.convs.append(GCNConv(hidden, hidden))
+        self.convs.append(GCNConv(hidden, out_dim))
     def forward(self, x, edge_index):
-        row, col = edge_index
-        deg = torch.bincount(row, minlength=x.size(0)).clamp(min=1).float()
-        norm = deg.pow(-0.5)
-        h = x @ self.weight + self.bias
-        msg = h[col] * norm[row].unsqueeze(-1) * norm[col].unsqueeze(-1)
-        out = torch.zeros_like(h)
-        out.index_add_(0, row, msg)
-        return out
+        for i, c in enumerate(self.convs):
+            x = c(x, edge_index)
+            if i < len(self.convs)-1:
+                x = F.relu(x); x = F.dropout(x, p=0.5, training=self.training)
+        return x
 
-class GCN(nn.Module):
-    def __init__(self, in_dim, hidden, out_dim, n_layers, init_type='glorot'):
+class GCNEuclidean(nn.Module):
+    def __init__(self, in_dim, hidden, out_dim, n_layers=2, d_dim=16):
         super().__init__()
-        self.layers = nn.ModuleList()
-        self.layers.append(GCNLayer(in_dim, hidden, init_type, depth=n_layers))
-        for _ in range(n_layers - 2):
-            self.layers.append(GCNLayer(hidden, hidden, init_type, depth=n_layers))
-        self.layers.append(GCNLayer(hidden, out_dim, init_type, depth=n_layers))
+        self.encoder = nn.Sequential(
+            nn.Linear(in_dim, d_dim*2), nn.ReLU(), nn.Linear(d_dim*2, d_dim))
+        self.convs = nn.ModuleList([GCNConv(in_dim, hidden)])
+        for _ in range(n_layers-2):
+            self.convs.append(GCNConv(hidden, hidden))
+        self.convs.append(GCNConv(hidden, out_dim))
+    def forward(self, x, edge_index):
+        z = self.encoder(x)
+        row, col = edge_index
+        w = torch.exp(-(z[row]-z[col]).norm(dim=-1))
+        for i, c in enumerate(self.convs):
+            x = c(x, edge_index, edge_weight=w)
+            if i < len(self.convs)-1:
+                x = F.relu(x); x = F.dropout(x, p=0.5, training=self.training)
+        return x
 
-    def forward(self, x, edge_index, return_layers=False):
-        reps = [x.detach().cpu()]
-        for i, layer in enumerate(self.layers):
-            x = layer(x, edge_index)
-            if i < len(self.layers) - 1:
-                x = F.relu(x)
-                x = F.dropout(x, p=0.5, training=self.training)
-            reps.append(x.detach().cpu())
-        return (x, reps) if return_layers else x
-
-# ============================================================
-# 谱熵
-# ============================================================
-def spectral_entropy(H):
-    H = H - H.mean(dim=0, keepdim=True)
-    try:
-        s = torch.linalg.svdvals(H)
-    except Exception:
-        return float('nan')
-    s2 = s ** 2
-    s2 = s2 / (s2.sum() + 1e-12)
-    s2 = s2[s2 > 1e-12]
-    return float(-(s2 * torch.log(s2)).sum().item())
+class GCNBergman(nn.Module):
+    def __init__(self, in_dim, hidden, out_dim, n_layers=2, d_dim=16):
+        super().__init__()
+        self.encoder = BergmanEncoder(in_dim, d_dim)
+        self.convs = nn.ModuleList([GCNConv(in_dim, hidden)])
+        for _ in range(n_layers-2):
+            self.convs.append(GCNConv(hidden, hidden))
+        self.convs.append(GCNConv(hidden, out_dim))
+    def forward(self, x, edge_index):
+        z_re, z_im = self.encoder(x)
+        w = bergman_weights(z_re, z_im, edge_index)
+        for i, c in enumerate(self.convs):
+            x = c(x, edge_index, edge_weight=w)
+            if i < len(self.convs)-1:
+                x = F.relu(x); x = F.dropout(x, p=0.5, training=self.training)
+        return x
 
 # ============================================================
 # 训练
 # ============================================================
-def train_model(model, data, epochs=200, lr=0.01, wd=5e-4):
+def train_eval(model, data, epochs=200, lr=0.01, wd=5e-4, seed=0):
+    torch.manual_seed(seed); np.random.seed(seed)
+    model = model.to(device)
     opt = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=wd)
-    tm = data.train_mask
+    tm, vm, te = data.train_mask, data.val_mask, data.test_mask
+    best_val, best_test = 0, 0
     for _ in range(epochs):
         model.train(); opt.zero_grad()
         out = model(data.x, data.edge_index)
         loss = F.cross_entropy(out[tm], data.y[tm])
         loss.backward(); opt.step()
-    model.eval()
-    with torch.no_grad():
-        out = model(data.x, data.edge_index)
-        val = (out[data.val_mask].argmax(1) == data.y[data.val_mask]).float().mean().item()
-        test = (out[data.test_mask].argmax(1) == data.y[data.test_mask]).float().mean().item()
-    return val, test
-
-def load_dataset(name):
-    if name == 'Cora':
-        data = Planetoid(root='/tmp/Cora', name='Cora')[0]
-    elif name == 'Chameleon':
-        data = WikipediaNetwork(root='/tmp/Wiki', name='chameleon')[0]
-    data = data.to(device)
-    data.edge_index = to_undirected(data.edge_index)
-    data.edge_index, _ = remove_self_loops(data.edge_index)
-    if data.x.is_sparse: data.x = data.x.to_dense()
-    data.x = torch.nan_to_num(data.x).float()
-    data.y = data.y.long()
-    if data.train_mask.dim() > 1:
-        data.train_mask = data.train_mask[:, 0]
-        data.val_mask = data.val_mask[:, 0]
-        data.test_mask = data.test_mask[:, 0]
-    return data
+        model.eval()
+        with torch.no_grad():
+            out = model(data.x, data.edge_index)
+            val = (out[vm].argmax(1) == data.y[vm]).float().mean().item()
+            if val > best_val:
+                best_val = val
+                best_test = (out[te].argmax(1) == data.y[te]).float().mean().item()
+    return best_test
 
 # ============================================================
-# 跑实验
+# 合成枢纽图
 # ============================================================
-DATASETS = ['Cora', 'Chameleon']
-DEPTHS = [2, 4, 8, 16, 32]
-INITS = ['glorot', 'fp']
+def make_hub_graph(n_comm=5, n_per_comm=50, n_hub=5, seed=0):
+    rng = np.random.default_rng(seed)
+    N = n_comm * n_per_comm + n_hub
+    labels = np.zeros(N, dtype=int)
+    for c in range(n_comm):
+        labels[c*n_per_comm:(c+1)*n_per_comm] = c
+    labels[-n_hub:] = n_comm  # hub 作为额外类别
+
+    edges = []
+    # 社区内边
+    for c in range(n_comm):
+        s = c * n_per_comm
+        for i in range(n_per_comm):
+            for j in range(i+1, n_per_comm):
+                if rng.random() < 0.15:
+                    edges.append((s+i, s+j)); edges.append((s+j, s+i))
+    # hub 连接所有社区节点
+    for h in range(n_hub):
+        hub_id = n_comm * n_per_comm + h
+        for c in range(n_comm):
+            for i in range(n_per_comm):
+                if rng.random() < 0.05:
+                    edges.append((hub_id, c*n_per_comm+i))
+                    edges.append((c*n_per_comm+i, hub_id))
+    edge_index = torch.tensor(edges, dtype=torch.long).t().contiguous()
+
+    # 特征：类别 one-hot + 噪声
+    feat_dim = n_comm + n_hub + 20
+    X = np.zeros((N, feat_dim))
+    for i in range(N):
+        X[i, labels[i]] = 1.0
+    X += rng.normal(0, 0.1, X.shape)
+
+    perm = rng.permutation(N)
+    n_train = int(0.5 * N); n_val = int(0.2 * N)
+    train_mask = torch.zeros(N, dtype=torch.bool); train_mask[perm[:n_train]] = True
+    val_mask = torch.zeros(N, dtype=torch.bool); val_mask[perm[n_train:n_train+n_val]] = True
+    test_mask = torch.zeros(N, dtype=torch.bool); test_mask[perm[n_train+n_val:]] = True
+
+    return Data(x=torch.tensor(X, dtype=torch.float),
+                edge_index=edge_index,
+                y=torch.tensor(labels, dtype=torch.long),
+                train_mask=train_mask, val_mask=val_mask, test_mask=test_mask)
+
+# ============================================================
+# 实验
+# ============================================================
 SEEDS = [0, 1, 2]
+MODELS = {
+    'GCN-Uniform': GCNUniform,
+    'GCN-Euclidean': GCNEuclidean,
+    'GCN-Bergman': GCNBergman,
+}
 
-all_results = {}
+# --- Cora ---
+print('\n' + '='*60)
+print('Cora')
+print('='*60)
+cora = Planetoid(root='/tmp/Cora', name='Cora')[0].to(device)
+cora.edge_index = to_undirected(cora.edge_index)
+cora.edge_index, _ = remove_self_loops(cora.edge_index)
+if cora.x.is_sparse: cora.x = cora.x.to_dense()
+cora.x = torch.nan_to_num(cora.x).float()
+print(f'  nodes={cora.num_nodes}, edges={cora.num_edges}, classes={int(cora.y.max())+1}')
 
-for ds_name in DATASETS:
-    data = load_dataset(ds_name)
-    num_classes = int(data.y.max()) + 1
-    print(f'\n{"="*60}\n{ds_name}\n{"="*60}')
+cora_results = {}
+for name, cls in MODELS.items():
+    accs = [train_eval(cls(cora.x.shape[1], 64, int(cora.y.max())+1, 2), cora, seed=s) for s in SEEDS]
+    cora_results[name] = (np.mean(accs), np.std(accs))
+    print(f'  {name:>14}: {np.mean(accs):.4f} ± {np.std(accs):.4f}')
 
-    for init_type in INITS:
-        for depth in DEPTHS:
-            test_accs, entropies = [], []
-            for seed in SEEDS:
-                torch.manual_seed(seed); np.random.seed(seed)
-                model = GCN(data.x.shape[1], 64, num_classes, depth, init_type).to(device)
-                lr = 0.01 if depth <= 8 else 0.005
-                val, test = train_model(model, data, epochs=200, lr=lr)
-                test_accs.append(test)
-                with torch.no_grad():
-                    _, reps = model(data.x, data.edge_index, return_layers=True)
-                ents = [spectral_entropy(r) for r in reps]
-                entropies.append(ents)
-            min_len = min(len(e) for e in entropies)
-            ent_mean = np.mean([e[:min_len] for e in entropies], axis=0)
-            acc_mean = np.mean(test_accs)
-            acc_std = np.std(test_accs)
-            all_results[(ds_name, init_type, depth)] = {
-                'entropy': ent_mean,
-                'test_acc': acc_mean,
-                'test_std': acc_std,
-            }
-            print(f'  {init_type:>6} | depth={depth:>2} | '
-                  f'test={acc_mean:.4f} ± {acc_std:.4f} | '
-                  f'final entropy={ent_mean[-1]:.4f}')
+# --- 合成枢纽图 ---
+print('\n' + '='*60)
+print('合成枢纽图（5社区 + 5枢纽）')
+print('='*60)
+hub = make_hub_graph().to(device)
+print(f'  nodes={hub.num_nodes}, edges={hub.num_edges}, classes={int(hub.y.max())+1}')
+
+hub_results = {}
+for name, cls in MODELS.items():
+    accs = [train_eval(cls(hub.x.shape[1], 64, int(hub.y.max())+1, 2), hub, seed=s) for s in SEEDS]
+    hub_results[name] = (np.mean(accs), np.std(accs))
+    print(f'  {name:>14}: {np.mean(accs):.4f} ± {np.std(accs):.4f}')
 
 # ============================================================
-# 画图
+# 汇总 + 柱状图
 # ============================================================
-fig, axes = plt.subplots(1, len(DATASETS), figsize=(14, 5))
-for ax_idx, ds_name in enumerate(DATASETS):
-    ax = axes[ax_idx]
-    colors = {'glorot': 'tab:blue', 'fp': 'tab:orange'}
-    for init_type in INITS:
-        for depth, ls in zip([4, 8, 16], ['-', '--', ':']):
-            key = (ds_name, init_type, depth)
-            if key not in all_results:
-                continue
-            ent = all_results[key]['entropy']
-            x = np.arange(len(ent))
-            ax.plot(x, ent, ls, color=colors[init_type],
-                    label=f'{init_type}, D={depth}', alpha=0.8)
-    ax.set_xlabel('Layer')
-    ax.set_ylabel('Spectral Entropy')
-    ax.set_title(f'{ds_name}: Spectral Entropy per Layer')
-    ax.legend(fontsize=8, ncol=2)
-    ax.grid(alpha=0.3)
-plt.tight_layout()
-plt.savefig('/tmp/fp_init_v2.png', dpi=150)
-plt.show()
-
 print('\n\n================ 汇总 ================')
-print(f"{'Dataset':>10} {'Init':>8} {'Depth':>6} {'TestAcc':>10} {'FinalEnt':>10}")
-for ds_name in DATASETS:
-    for init_type in INITS:
-        for depth in DEPTHS:
-            r = all_results[(ds_name, init_type, depth)]
-            print(f"{ds_name:>10} {init_type:>8} {depth:>6} "
-                  f"{r['test_acc']:>10.4f} {r['entropy'][-1]:>10.4f}")
+print(f"{'Dataset':>14} {'Model':>14} {'Test Acc':>18}")
+for ds_name, res in [('Cora', cora_results), ('HubGraph', hub_results)]:
+    for name in MODELS:
+        m, s = res[name]
+        print(f"{ds_name:>14} {name:>14} {m:.4f} ± {s:.4f}")
+
+fig, axes = plt.subplots(1, 2, figsize=(14, 5))
+for ax, (ds_name, res) in zip(axes, [('Cora', cora_results), ('Hub Graph', hub_results)]):
+    names = list(MODELS.keys())
+    means = [res[n][0] for n in names]
+    stds = [res[n][1] for n in names]
+    colors = ['tab:blue', 'tab:green', 'tab:orange']
+    bars = ax.bar(names, means, yerr=stds, capsize=5, color=colors)
+    ax.set_ylabel('Test Accuracy')
+    ax.set_title(ds_name)
+    ax.set_ylim(0, 1)
+    for b, m in zip(bars, means):
+        ax.text(b.get_x()+b.get_width()/2, m+0.02, f'{m:.3f}', ha='center', fontsize=9)
+plt.tight_layout()
+plt.savefig('/tmp/bergman_vs_baselines.png', dpi=150)
+plt.show()
+print('\n图已保存到 /tmp/bergman_vs_baselines.png')
