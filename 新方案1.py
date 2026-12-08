@@ -35,51 +35,67 @@ class StandardGCN(nn.Module):
         for i, layer in enumerate(self.layers):
             x = layer(x, edge_index)
             if i < len(self.layers) - 1:
-                x = F.relu(x)
-                x = F.dropout(x, p=0.5, training=self.training)
+                x = F.relu(x); x = F.dropout(x, p=0.5, training=self.training)
         return x
 
 # ============================================================
-# Sheaf-GCN：带限制映射的消息传递
+# 正交传播 GCN (Ortho-GCN)
 # ============================================================
-class SheafGCNLayer(nn.Module):
-    """每个节点学习一个 d×d 的限制映射，消息先对齐再聚合"""
-    def __init__(self, dim):
+class OrthoPropagation(nn.Module):
+    """用 Cayley 变换 + Neumann 级数实现的正交传播"""
+    def __init__(self, dim, K=3):
         super().__init__()
-        self.lin = nn.Linear(dim, dim, bias=False)
-        # 为每个节点生成一个 d×d 映射：用低秩分解控制参数量
-        self.map_gen = nn.Linear(dim, dim * 2, bias=False)  # 生成两个向量，外积得映射
-    def forward(self, x, edge_index):
-        row, col = edge_index
-        h = self.lin(x)
-        # 为每个节点生成限制映射的两个因子 (u_i, v_i)，映射 = u_i v_i^T
-        uv = self.map_gen(h)  # [N, 2*dim]
-        u, v = uv.chunk(2, dim=-1)  # 各 [N, dim]
-        # 对每条边 (col -> row)，把 h[col] 用 row 的限制映射翻译
-        # 映射作用：h[col] -> u[row] * (v[row]^T h[col])，标量再乘 u[row]
-        scalar = (v[row] * h[col]).sum(dim=-1, keepdim=True)  # [E, 1]
-        msg = u[row] * scalar  # [E, dim]
-        deg = degree(row, x.size(0), dtype=x.dtype).clamp(min=1)
-        norm = deg.pow(-0.5)
-        msg = msg * norm[row].unsqueeze(-1) * norm[col].unsqueeze(-1)
-        out = torch.zeros_like(h)
-        out.index_add_(0, row, msg)
+        self.W = nn.Linear(dim, dim, bias=False)
+        self.K = K
+    def forward(self, x):
+        # 构造斜对称矩阵的作用：Sx = Wx - W^T x
+        # 注意：这里为了效率，直接用 W(x) - W^T(x)
+        # 但 W 是一个线性层，W^T 相当于转置权重。
+        # 在 PyTorch 中，我们可以直接算两次。
+        # 简化起见，直接算 Sx 和 S^2x ... 
+        # 我们让 S 作用于 x，但为了保持 O(N * d^2)，通常 S 作用于特征。
+        # 这里我们使用一个简化且极度稳定的版本：
+        # P(x) ≈ x - 2Sx + 2S^2x - 2S^3x
+        # 其中 S 由 W 定义。
+        Wx = self.W(x)
+        # 为了得到 Sx = Wx - W^T x，我们需要 W 的转置作用于 x。
+        # 因为 W 是方阵，我们可以用 weight 的转置。
+        Wt_x = F.linear(x, self.W.weight.t())
+        Sx = Wx - Wt_x
+        
+        out = x.clone()
+        term = Sx
+        sign = -2.0
+        for k in range(1, self.K + 1):
+            out = out + sign * term
+            # 下一项 term = S(term)
+            W_term = self.W(term)
+            Wt_term = F.linear(term, self.W.weight.t())
+            term = W_term - Wt_term
+            sign = -sign
         return out
 
-class SheafGCN(nn.Module):
+class OrthoGCNLayer(nn.Module):
+    def __init__(self, in_dim, out_dim, K=3):
+        super().__init__()
+        self.lin = nn.Linear(in_dim, out_dim, bias=False)
+        self.prop = OrthoPropagation(out_dim, K=K)
+    def forward(self, x, edge_index):
+        h = self.lin(x)
+        h = self.prop(h)
+        return h
+
+class OrthoGCN(nn.Module):
     def __init__(self, in_dim, hidden, out_dim, n_layers):
         super().__init__()
-        self.input_proj = nn.Linear(in_dim, hidden) if in_dim != hidden else nn.Identity()
-        self.layers = nn.ModuleList([SheafGCNLayer(hidden) for _ in range(n_layers - 1)])
-        self.out_proj = nn.Linear(hidden, out_dim)
+        dims = [in_dim] + [hidden] * (n_layers - 1) + [out_dim]
+        self.layers = nn.ModuleList([OrthoGCNLayer(dims[i], dims[i+1]) for i in range(n_layers)])
     def forward(self, x, edge_index):
-        x = self.input_proj(x)
         for i, layer in enumerate(self.layers):
             x = layer(x, edge_index)
             if i < len(self.layers) - 1:
-                x = F.relu(x)
-                x = F.dropout(x, p=0.5, training=self.training)
-        return self.out_proj(x)
+                x = F.relu(x); x = F.dropout(x, p=0.5, training=self.training)
+        return x
 
 # ============================================================
 # 训练/评估
@@ -132,7 +148,7 @@ for ds_name in DATASETS:
     num_classes = int(data.y.max()) + 1
     print(f'\n{"="*60}\n{ds_name}: {data.num_nodes} nodes, {num_classes} classes\n{"="*60}')
     for depth in DEPTHS:
-        for model_name, model_cls in [('Standard', StandardGCN), ('Sheaf', SheafGCN)]:
+        for model_name, model_cls in [('Standard', StandardGCN), ('Ortho', OrthoGCN)]:
             accs = []
             for seed in SEEDS:
                 torch.manual_seed(seed); np.random.seed(seed)
@@ -146,12 +162,12 @@ for ds_name in DATASETS:
 
 # 汇总
 print('\n\n================ 汇总（Test Acc） ================')
-print(f"{'Dataset':>10} {'Depth':>6} {'Standard':>18} {'Sheaf':>18} {'Δ':>10}")
+print(f"{'Dataset':>10} {'Depth':>6} {'Standard':>18} {'Ortho':>18} {'Δ':>10}")
 for ds_name in DATASETS:
     for depth in DEPTHS:
         s, s_std = results[(ds_name, depth, 'Standard')]
-        f, f_std = results[(ds_name, depth, 'Sheaf')]
-        print(f"{ds_name:>10} {depth:>6} {s:>9.4f} ± {s_std:.4f} {f:>9.4f} ± {f_std:.4f} {f-s:>+10.4f}")
+        o, o_std = results[(ds_name, depth, 'Ortho')]
+        print(f"{ds_name:>10} {depth:>6} {s:>9.4f} ± {s_std:.4f} {o:>9.4f} ± {o_std:.4f} {o-s:>+10.4f}")
 
 # 柱状图
 fig, axes = plt.subplots(1, len(DATASETS), figsize=(12, 4))
@@ -159,17 +175,17 @@ for ax_idx, ds_name in enumerate(DATASETS):
     ax = axes[ax_idx]
     x = np.arange(len(DEPTHS)); w = 0.35
     s_means = [results[(ds_name, d, 'Standard')][0] for d in DEPTHS]
-    f_means = [results[(ds_name, d, 'Sheaf')][0] for d in DEPTHS]
+    o_means = [results[(ds_name, d, 'Ortho')][0] for d in DEPTHS]
     s_stds = [results[(ds_name, d, 'Standard')][1] for d in DEPTHS]
-    f_stds = [results[(ds_name, d, 'Sheaf')][1] for d in DEPTHS]
+    o_stds = [results[(ds_name, d, 'Ortho')][1] for d in DEPTHS]
     ax.bar(x - w/2, s_means, w, yerr=s_stds, capsize=3, label='Standard GCN')
-    ax.bar(x + w/2, f_means, w, yerr=f_stds, capsize=3, label='Sheaf-GCN')
+    ax.bar(x + w/2, o_means, w, yerr=o_stds, capsize=3, label='Ortho-GCN')
     ax.set_xticks(x); ax.set_xticklabels([f'{d}L' for d in DEPTHS])
     ax.set_title(ds_name); ax.set_ylabel('Test Acc'); ax.legend(); ax.grid(alpha=0.3)
     for i in range(len(DEPTHS)):
         ax.text(i - w/2, s_means[i] + s_stds[i] + 0.01, f'{s_means[i]:.3f}', ha='center', fontsize=8)
-        ax.text(i + w/2, f_means[i] + f_stds[i] + 0.01, f'{f_means[i]:.3f}', ha='center', fontsize=8)
+        ax.text(i + w/2, o_means[i] + o_stds[i] + 0.01, f'{o_means[i]:.3f}', ha='center', fontsize=8)
 plt.tight_layout()
-plt.savefig('/tmp/sheaf_vs_standard.png', dpi=150)
+plt.savefig('/tmp/ortho_vs_standard.png', dpi=150)
 plt.show()
-print('\n图已保存到 /tmp/sheaf_vs_standard.png')
+print('\n图已保存到 /tmp/ortho_vs_standard.png')
