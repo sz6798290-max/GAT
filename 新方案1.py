@@ -2,177 +2,197 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from scipy.cluster.hierarchy import linkage, cophenet
-from scipy.spatial.distance import squareform
-from sklearn.decomposition import PCA
-from torch_geometric.data import Data
-from torch_geometric.nn import GCNConv
+import matplotlib.pyplot as plt
+from torch_geometric.datasets import Planetoid, WikipediaNetwork
+from torch_geometric.utils import to_undirected, remove_self_loops
 
 device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 print(f'Using device: {device}')
 
 # ============================================================
-# p-adic 层次权重
+# 自定义 GCN 层（手动初始化，两种方案）
 # ============================================================
-def compute_hierarchical_weights(X, edge_index, method='average', max_dim=128):
-    X_np = X.detach().cpu().numpy()
-    if X_np.shape[1] > max_dim:
-        X_np = PCA(n_components=max_dim, random_state=0).fit_transform(X_np)
-    Z = linkage(X_np, method=method)
-    result = cophenet(Z)
-    coph_condensed = result[1] if isinstance(result, tuple) else result
-    coph = squareform(coph_condensed)
-    max_coph = coph.max() + 1e-8
-    row, col = edge_index.cpu().numpy()
-    d = coph[row, col]
-    w = 1.0 - d / max_coph
-    w = np.clip(w, 1e-3, 1.0)
-    return torch.tensor(w, dtype=torch.float, device=edge_index.device)
-
-# ============================================================
-# GCN
-# ============================================================
-class GCN(nn.Module):
-    def __init__(self, in_dim, hidden, out_dim, n_layers=2):
+class GCNLayer(nn.Module):
+    def __init__(self, in_dim, out_dim, init_type='glorot', depth=1):
         super().__init__()
-        self.convs = nn.ModuleList()
-        self.convs.append(GCNConv(in_dim, hidden))
+        self.weight = nn.Parameter(torch.empty(in_dim, out_dim))
+        self.bias = nn.Parameter(torch.zeros(out_dim))
+        self.reset_parameters(init_type, depth)
+
+    def reset_parameters(self, init_type, depth):
+        fan_in, fan_out = self.weight.shape
+        if init_type == 'glorot':
+            # 标准 Glorot: var = 2 / (fan_in + fan_out)
+            std = np.sqrt(2.0 / (fan_in + fan_out))
+        elif init_type == 'fp':
+            # 自由概率论启发: 方差随深度衰减（补偿多层连乘的谱坍缩）
+            # 基于 MP 定律，L 层连乘后谱会收缩，用 1/sqrt(L) 缩放补偿
+            std = np.sqrt(2.0 / (fan_in + fan_out)) / (depth ** 0.5)
+        else:
+            raise ValueError(init_type)
+        nn.init.normal_(self.weight, mean=0.0, std=std)
+        nn.init.zeros_(self.bias)
+
+    def forward(self, x, edge_index):
+        row, col = edge_index
+        deg = torch.bincount(row, minlength=x.size(0)).clamp(min=1).float()
+        norm = deg.pow(-0.5)
+        h = x @ self.weight + self.bias
+        msg = h[col] * norm[row].unsqueeze(-1) * norm[col].unsqueeze(-1)
+        out = torch.zeros_like(h)
+        out.index_add_(0, row, msg)
+        return out
+
+class GCN(nn.Module):
+    def __init__(self, in_dim, hidden, out_dim, n_layers, init_type='glorot'):
+        super().__init__()
+        self.layers = nn.ModuleList()
+        self.layers.append(GCNLayer(in_dim, hidden, init_type, depth=n_layers))
         for _ in range(n_layers - 2):
-            self.convs.append(GCNConv(hidden, hidden))
-        self.convs.append(GCNConv(hidden, out_dim))
-    def forward(self, x, edge_index, edge_weight=None):
-        for i, conv in enumerate(self.convs):
-            x = conv(x, edge_index, edge_weight=edge_weight)
-            if i < len(self.convs) - 1:
+            self.layers.append(GCNLayer(hidden, hidden, init_type, depth=n_layers))
+        self.layers.append(GCNLayer(hidden, out_dim, init_type, depth=n_layers))
+
+    def forward(self, x, edge_index, return_layers=False):
+        reps = [x.detach().cpu()]
+        for i, layer in enumerate(self.layers):
+            x = layer(x, edge_index)
+            if i < len(self.layers) - 1:
                 x = F.relu(x)
                 x = F.dropout(x, p=0.5, training=self.training)
-        return x
+            reps.append(x.detach().cpu())
+        return (x, reps) if return_layers else x
 
-def train_eval_gcn(data, use_weight, seed=0, epochs=200, lr=0.01, wd=5e-4):
-    torch.manual_seed(seed); np.random.seed(seed)
-    model = GCN(data.x.shape[1], 64, int(data.y.max())+1, n_layers=2).to(device)
+# ============================================================
+# 谱熵：衡量表示矩阵的谱分布宽度
+# ============================================================
+def spectral_entropy(H):
+    """对 H (N×d) 做 SVD，用奇异值平方的归一化分布算熵。
+       熵高 = 谱宽 = 未坍缩；熵低 = 谱集中 = 坍缩。"""
+    H = H - H.mean(dim=0, keepdim=True)
+    try:
+        s = torch.linalg.svdvals(H)
+    except Exception:
+        return float('nan')
+    s2 = s ** 2
+    s2 = s2 / (s2.sum() + 1e-12)
+    s2 = s2[s2 > 1e-12]
+    return float(-(s2 * torch.log(s2)).sum().item())
+
+# ============================================================
+# 训练与评估
+# ============================================================
+def train_model(model, data, epochs=200, lr=0.01, wd=5e-4):
     opt = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=wd)
-    ew = compute_hierarchical_weights(data.x, data.edge_index) if use_weight else None
-    best_val, best_test = 0, 0
+    tm = data.train_mask
     for _ in range(epochs):
         model.train(); opt.zero_grad()
-        out = model(data.x, data.edge_index, edge_weight=ew)
-        loss = F.cross_entropy(out[data.train_mask], data.y[data.train_mask])
+        out = model(data.x, data.edge_index)
+        loss = F.cross_entropy(out[tm], data.y[tm])
         loss.backward(); opt.step()
-        model.eval()
-        with torch.no_grad():
-            out = model(data.x, data.edge_index, edge_weight=ew)
-            val = (out[data.val_mask].argmax(1) == data.y[data.val_mask]).float().mean().item()
-            if val > best_val:
-                best_val = val
-                best_test = (out[data.test_mask].argmax(1) == data.y[data.test_mask]).float().mean().item()
-    return best_test
+    model.eval()
+    with torch.no_grad():
+        out = model(data.x, data.edge_index)
+        val = (out[data.val_mask].argmax(1) == data.y[data.val_mask]).float().mean().item()
+        test = (out[data.test_mask].argmax(1) == data.y[data.test_mask]).float().mean().item()
+    return val, test
+
+def load_dataset(name):
+    if name == 'Cora':
+        data = Planetoid(root='/tmp/Cora', name='Cora')[0]
+    elif name == 'Chameleon':
+        data = WikipediaNetwork(root='/tmp/Wiki', name='chameleon')[0]
+    data = data.to(device)
+    data.edge_index = to_undirected(data.edge_index)
+    data.edge_index, _ = remove_self_loops(data.edge_index)
+    if data.x.is_sparse: data.x = data.x.to_dense()
+    data.x = torch.nan_to_num(data.x).float()
+    data.y = data.y.long()
+    if data.train_mask.dim() > 1:
+        data.train_mask = data.train_mask[:, 0]
+        data.val_mask = data.val_mask[:, 0]
+        data.test_mask = data.test_mask[:, 0]
+    return data
 
 # ============================================================
-# 嵌套 SBM
+# 跑实验：两个数据集 × 两种初始化 × 多个深度
 # ============================================================
-def lcp_bits(a, b, levels):
-    if a == b:
-        return levels
-    for k in range(1, levels + 1):
-        if (a >> k) == (b >> k):
-            return levels - k
-    return 0
+DATASETS = ['Cora', 'Chameleon']
+DEPTHS = [2, 4, 8, 16, 32]
+INITS = ['glorot', 'fp']
+SEEDS = [0, 1, 2]
 
-def make_nested_sbm(levels=3, fanout=2, n_per_leaf=20,
-                    p_within=0.3, p_between=0.005,
-                    noise=1.5, feat_dim=16, seed=0):
-    rng = np.random.default_rng(seed)
-    n_leaves = fanout ** levels
-    N = n_leaves * n_per_leaf
-    leaf_of = np.repeat(np.arange(n_leaves), n_per_leaf)
-    feat = np.zeros((n_leaves, feat_dim))
-    for level in range(levels):
-        step = fanout ** (levels - level - 1)
-        n_anc = n_leaves // step
-        anc_mean = rng.normal(0, 1.0, (n_anc, feat_dim))
-        for l in range(n_leaves):
-            feat[l] += anc_mean[l // step]
-    feat = feat / levels
-    X = feat[leaf_of] + noise * rng.normal(0, 1, (N, feat_dim))
+all_results = {}
 
-    edges = []
-    for i in range(N):
-        for j in range(i+1, N):
-            depth = lcp_bits(leaf_of[i], leaf_of[j], levels)
-            p = p_between + (p_within - p_between) * (depth / levels)
-            if rng.random() < p:
-                edges.append((i, j)); edges.append((j, i))
-    edge_index = torch.tensor(edges, dtype=torch.long).t().contiguous() if edges else torch.zeros((2,0), dtype=torch.long)
+for ds_name in DATASETS:
+    data = load_dataset(ds_name)
+    num_classes = int(data.y.max()) + 1
+    print(f'\n{"="*60}\n{ds_name}: {data.num_nodes} nodes, '
+          f'{data.num_edges} edges, {num_classes} classes\n{"="*60}')
 
-    labels = torch.tensor(leaf_of, dtype=torch.long)
-    X_t = torch.tensor(X, dtype=torch.float)
-    perm = torch.randperm(N)
-    n_train = int(0.6 * N); n_val = int(0.2 * N)
-    train_mask = torch.zeros(N, dtype=torch.bool); train_mask[perm[:n_train]] = True
-    val_mask = torch.zeros(N, dtype=torch.bool); val_mask[perm[n_train:n_train+n_val]] = True
-    test_mask = torch.zeros(N, dtype=torch.bool); test_mask[perm[n_train+n_val:]] = True
-    return Data(x=X_t, edge_index=edge_index, y=labels,
-                train_mask=train_mask, val_mask=val_mask, test_mask=test_mask)
+    for init_type in INITS:
+        for depth in DEPTHS:
+            test_accs, entropies = [], []
+            for seed in SEEDS:
+                torch.manual_seed(seed); np.random.seed(seed)
+                model = GCN(data.x.shape[1], 64, num_classes, depth, init_type).to(device)
+                lr = 0.01 if depth <= 8 else 0.005
+                val, test = train_model(model, data, epochs=200, lr=lr)
+                test_accs.append(test)
+                with torch.no_grad():
+                    _, reps = model(data.x, data.edge_index, return_layers=True)
+                ents = [spectral_entropy(r) for r in reps]
+                entropies.append(ents)
+            # 对种子取平均
+            min_len = min(len(e) for e in entropies)
+            ent_mean = np.mean([e[:min_len] for e in entropies], axis=0)
+            acc_mean = np.mean(test_accs)
+            acc_std = np.std(test_accs)
+            all_results[(ds_name, init_type, depth)] = {
+                'entropy': ent_mean,
+                'test_acc': acc_mean,
+                'test_std': acc_std,
+            }
+            print(f'  {init_type:>6} | depth={depth:>2} | '
+                  f'test={acc_mean:.4f} ± {acc_std:.4f} | '
+                  f'final entropy={ent_mean[-1]:.4f}')
 
 # ============================================================
-# 实验一：多种子稳定性（默认层次设定）
+# 画图：每个数据集一张图，横轴层数，纵轴谱熵
 # ============================================================
-print('\n' + '='*60)
-print('实验一：嵌套SBM 多种子稳定性 (5 seeds)')
-print('='*60)
+fig, axes = plt.subplots(1, len(DATASETS), figsize=(14, 5))
 
-SEEDS = [0, 1, 2, 3, 4]
-sbm = make_nested_sbm().to(device)
-print(f'  nodes={sbm.num_nodes}, edges={sbm.num_edges}, classes={int(sbm.y.max())+1}')
+for ax_idx, ds_name in enumerate(DATASETS):
+    ax = axes[ax_idx]
+    colors = {'glorot': 'tab:blue', 'fp': 'tab:orange'}
+    for init_type in INITS:
+        # 选几个代表性深度画曲线
+        for depth, ls in zip([4, 8, 16], ['-', '--', ':']):
+            key = (ds_name, init_type, depth)
+            if key not in all_results:
+                continue
+            ent = all_results[key]['entropy']
+            x = np.arange(len(ent))
+            ax.plot(x, ent, ls, color=colors[init_type],
+                    label=f'{init_type}, D={depth}', alpha=0.8)
+    ax.set_xlabel('Layer')
+    ax.set_ylabel('Spectral Entropy')
+    ax.set_title(f'{ds_name}: Spectral Entropy per Layer')
+    ax.legend(fontsize=8, ncol=2)
+    ax.grid(alpha=0.3)
 
-std_accs, wgt_accs = [], []
-for s in SEEDS:
-    std_acc = train_eval_gcn(sbm, use_weight=False, seed=s)
-    wgt_acc = train_eval_gcn(sbm, use_weight=True,  seed=s)
-    std_accs.append(std_acc); wgt_accs.append(wgt_acc)
-    print(f'  seed={s}: uniform={std_acc:.4f}, p-adic={wgt_acc:.4f}, Δ={wgt_acc - std_acc:+.4f}')
-
-std_mean, std_std = np.mean(std_accs), np.std(std_accs)
-wgt_mean, wgt_std = np.mean(wgt_accs), np.std(wgt_accs)
-print(f'\n  GCN (uniform): {std_mean:.4f} ± {std_std:.4f}')
-print(f'  GCN (p-adic) : {wgt_mean:.4f} ± {wgt_std:.4f}')
-print(f'  Δ mean       : {wgt_mean - std_mean:+.4f}')
-
-# ============================================================
-# 实验二：层次强度扫描
-# ============================================================
-print('\n' + '='*60)
-print('实验二：层次强度扫描 (p_between 越小 = 层次越强)')
-print('='*60)
-
-# 固定 p_within=0.3，让 p_between 从 0.001（极强层次）到 0.05（弱层次）
-P_BETWEEN_LIST = [0.001, 0.01, 0.05]
-SCAN_SEEDS = [0, 1, 2]
-
-scan_results = []
-for pb in P_BETWEEN_LIST:
-    sbm_scan = make_nested_sbm(p_between=pb, seed=0).to(device)
-    n_edges = sbm_scan.num_edges
-    std_list, wgt_list = [], []
-    for s in SCAN_SEEDS:
-        std_list.append(train_eval_gcn(sbm_scan, use_weight=False, seed=s))
-        wgt_list.append(train_eval_gcn(sbm_scan, use_weight=True,  seed=s))
-    std_m = np.mean(std_list); wgt_m = np.mean(wgt_list)
-    scan_results.append((pb, n_edges, std_m, wgt_m, wgt_m - std_m))
-    print(f'  p_between={pb:.3f} | edges={n_edges:>4} | '
-          f'uniform={std_m:.4f} | p-adic={wgt_m:.4f} | Δ={wgt_m - std_m:+.4f}')
+plt.tight_layout()
+plt.savefig('/tmp/fp_init_spectral_entropy.png', dpi=150)
+plt.show()
+print('\n图已保存到 /tmp/fp_init_spectral_entropy.png')
 
 # ============================================================
-# 汇总
+# 汇总表：每个深度的 final entropy 和 test acc
 # ============================================================
 print('\n\n================ 汇总 ================')
-print('\n[实验一：多种子稳定性]')
-print(f'  uniform: {std_mean:.4f} ± {std_std:.4f}')
-print(f'  p-adic : {wgt_mean:.4f} ± {wgt_std:.4f}')
-print(f'  Δ      : {wgt_mean - std_mean:+.4f}')
-
-print('\n[实验二：层次强度扫描]')
-print(f"{'p_between':>12} {'#edges':>8} {'uniform':>10} {'p-adic':>10} {'Δ':>10}")
-for pb, ne, sm, wm, d in scan_results:
-    print(f"{pb:>12.3f} {ne:>8} {sm:>10.4f} {wm:>10.4f} {d:>+10.4f}")
+print(f"{'Dataset':>10} {'Init':>8} {'Depth':>6} {'TestAcc':>10} {'FinalEnt':>10}")
+for ds_name in DATASETS:
+    for init_type in INITS:
+        for depth in DEPTHS:
+            r = all_results[(ds_name, init_type, depth)]
+            print(f"{ds_name:>10} {init_type:>8} {depth:>6} "
+                  f"{r['test_acc']:>10.4f} {r['entropy'][-1]:>10.4f}")
