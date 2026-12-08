@@ -2,235 +2,173 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-import matplotlib.pyplot as plt
-from torch_geometric.datasets import Planetoid
-from torch_geometric.data import Data
+from torch_geometric.datasets import Planetoid, WikipediaNetwork
 from torch_geometric.nn import GCNConv
 from torch_geometric.utils import to_undirected, remove_self_loops
 
 device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 print(f'Using device: {device}')
-torch.manual_seed(0); np.random.seed(0)
 
 # ============================================================
-# Bergman 编码器 + Calabi diastasis
+# McDiarmid 停止阈值
 # ============================================================
-class BergmanEncoder(nn.Module):
-    """把节点特征映射到复单位球（Bergman球）。输出 (N,2d)，实部+虚部。"""
-    def __init__(self, in_dim, d_dim=16):
+def mcdiarmid_threshold(num_nodes, delta=0.05, c=3.0):
+    """从 McDiarmid 集中不等式推导。
+    改变一个节点的特征，输出变化约为 O(1/N)。N 个节点平均后，
+    典型波动上界约为 sqrt(log(2/δ)/(2N))。c 是安全系数。
+    N 越大，阈值越小（数据越多，估计越稳，可以走得更深）。"""
+    return c * np.sqrt(np.log(2.0 / delta) / (2.0 * num_nodes))
+
+# ============================================================
+# 固定深度 GCN
+# ============================================================
+class FixedGCN(nn.Module):
+    def __init__(self, in_dim, hidden, out_dim, n_layers):
         super().__init__()
-        self.d_dim = d_dim
-        self.mlp = nn.Sequential(
-            nn.Linear(in_dim, d_dim * 2), nn.ReLU(),
-            nn.Linear(d_dim * 2, d_dim * 2), nn.Tanh()
-        )
-    def forward(self, x):
-        z = self.mlp(x) * 0.9
-        return z[:, :self.d_dim], z[:, self.d_dim:]
+        self.input_lin = nn.Linear(in_dim, hidden)
+        self.convs = nn.ModuleList([GCNConv(hidden, hidden) for _ in range(n_layers - 2)])
+        self.out = nn.Linear(hidden, out_dim)
 
-def calabi_diastasis(z_re, z_im, edge_index, eps=1e-6):
-    """D(u,v) = 0.5*log((1-|z_u|^2)(1-|z_v|^2) / |1-<z_u,z_v>|^2)"""
-    row, col = edge_index
-    zu_re, zu_im = z_re[row], z_im[row]
-    zv_re, zv_im = z_re[col], z_im[col]
-    norm_u = (zu_re**2 + zu_im**2).sum(-1).clamp(max=1-eps)
-    norm_v = (zv_re**2 + zv_im**2).sum(-1).clamp(max=1-eps)
-    # Hermitian 内积 <z_u, z_v>
-    re = (zu_re*zv_re + zu_im*zv_im).sum(-1)
-    im = (zu_re*zv_im - zu_im*zv_re).sum(-1)
-    denom = ((1-re)**2 + im**2).clamp(min=eps)
-    num = (1-norm_u) * (1-norm_v)
-    return (0.5 * torch.log(num/denom)).clamp(min=0)
-
-def bergman_weights(z_re, z_im, edge_index):
-    return torch.exp(-calabi_diastasis(z_re, z_im, edge_index))
-
-# ============================================================
-# 三种 GCN
-# ============================================================
-class GCNUniform(nn.Module):
-    def __init__(self, in_dim, hidden, out_dim, n_layers=2):
-        super().__init__()
-        self.convs = nn.ModuleList([GCNConv(in_dim, hidden)])
-        for _ in range(n_layers-2):
-            self.convs.append(GCNConv(hidden, hidden))
-        self.convs.append(GCNConv(hidden, out_dim))
     def forward(self, x, edge_index):
-        for i, c in enumerate(self.convs):
-            x = c(x, edge_index)
-            if i < len(self.convs)-1:
-                x = F.relu(x); x = F.dropout(x, p=0.5, training=self.training)
-        return x
-
-class GCNEuclidean(nn.Module):
-    def __init__(self, in_dim, hidden, out_dim, n_layers=2, d_dim=16):
-        super().__init__()
-        self.encoder = nn.Sequential(
-            nn.Linear(in_dim, d_dim*2), nn.ReLU(), nn.Linear(d_dim*2, d_dim))
-        self.convs = nn.ModuleList([GCNConv(in_dim, hidden)])
-        for _ in range(n_layers-2):
-            self.convs.append(GCNConv(hidden, hidden))
-        self.convs.append(GCNConv(hidden, out_dim))
-    def forward(self, x, edge_index):
-        z = self.encoder(x)
-        row, col = edge_index
-        w = torch.exp(-(z[row]-z[col]).norm(dim=-1))
-        for i, c in enumerate(self.convs):
-            x = c(x, edge_index, edge_weight=w)
-            if i < len(self.convs)-1:
-                x = F.relu(x); x = F.dropout(x, p=0.5, training=self.training)
-        return x
-
-class GCNBergman(nn.Module):
-    def __init__(self, in_dim, hidden, out_dim, n_layers=2, d_dim=16):
-        super().__init__()
-        self.encoder = BergmanEncoder(in_dim, d_dim)
-        self.convs = nn.ModuleList([GCNConv(in_dim, hidden)])
-        for _ in range(n_layers-2):
-            self.convs.append(GCNConv(hidden, hidden))
-        self.convs.append(GCNConv(hidden, out_dim))
-    def forward(self, x, edge_index):
-        z_re, z_im = self.encoder(x)
-        w = bergman_weights(z_re, z_im, edge_index)
-        for i, c in enumerate(self.convs):
-            x = c(x, edge_index, edge_weight=w)
-            if i < len(self.convs)-1:
-                x = F.relu(x); x = F.dropout(x, p=0.5, training=self.training)
-        return x
+        h = F.relu(self.input_lin(x))
+        for conv in self.convs:
+            h = F.relu(conv(h, edge_index))
+            h = F.dropout(h, p=0.5, training=self.training)
+        return self.out(h), len(self.convs) + 2
 
 # ============================================================
-# 训练
+# 自适应深度 GCN（McDiarmid 停止准则）
+# ============================================================
+class AdaptiveGCN(nn.Module):
+    def __init__(self, in_dim, hidden, out_dim, max_layers, threshold):
+        super().__init__()
+        self.max_layers = max_layers
+        self.threshold = threshold
+        self.input_lin = nn.Linear(in_dim, hidden)
+        self.convs = nn.ModuleList([GCNConv(hidden, hidden) for _ in range(max_layers - 2)])
+        self.out = nn.Linear(hidden, out_dim)
+
+    def forward(self, x, edge_index, record_deltas=False):
+        h = F.relu(self.input_lin(x))
+        h0_norm = h.norm().item() + 1e-8
+        actual_depth = 2
+        deltas = []
+        for i, conv in enumerate(self.convs):
+            h_new = F.relu(conv(h, edge_index))
+            delta = (h_new - h).norm().item() / h0_norm
+            deltas.append(delta)
+            actual_depth = i + 2
+            if delta < self.threshold:
+                h = h_new
+                break
+            h = F.dropout(h_new, p=0.5, training=self.training)
+        out = self.out(h)
+        if record_deltas:
+            return out, actual_depth, deltas
+        return out, actual_depth
+
+# ============================================================
+# 训练与评估
 # ============================================================
 def train_eval(model, data, epochs=200, lr=0.01, wd=5e-4, seed=0):
     torch.manual_seed(seed); np.random.seed(seed)
     model = model.to(device)
     opt = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=wd)
     tm, vm, te = data.train_mask, data.val_mask, data.test_mask
-    best_val, best_test = 0, 0
+    best_val, best_test, best_depth = 0, 0, 0
     for _ in range(epochs):
         model.train(); opt.zero_grad()
-        out = model(data.x, data.edge_index)
+        out, depth = model(data.x, data.edge_index)
         loss = F.cross_entropy(out[tm], data.y[tm])
         loss.backward(); opt.step()
         model.eval()
         with torch.no_grad():
-            out = model(data.x, data.edge_index)
+            out, depth = model(data.x, data.edge_index)
             val = (out[vm].argmax(1) == data.y[vm]).float().mean().item()
             if val > best_val:
                 best_val = val
                 best_test = (out[te].argmax(1) == data.y[te]).float().mean().item()
-    return best_test
+                best_depth = depth
+    return best_test, best_depth
 
-# ============================================================
-# 合成枢纽图
-# ============================================================
-def make_hub_graph(n_comm=5, n_per_comm=50, n_hub=5, seed=0):
-    rng = np.random.default_rng(seed)
-    N = n_comm * n_per_comm + n_hub
-    labels = np.zeros(N, dtype=int)
-    for c in range(n_comm):
-        labels[c*n_per_comm:(c+1)*n_per_comm] = c
-    labels[-n_hub:] = n_comm  # hub 作为额外类别
-
-    edges = []
-    # 社区内边
-    for c in range(n_comm):
-        s = c * n_per_comm
-        for i in range(n_per_comm):
-            for j in range(i+1, n_per_comm):
-                if rng.random() < 0.15:
-                    edges.append((s+i, s+j)); edges.append((s+j, s+i))
-    # hub 连接所有社区节点
-    for h in range(n_hub):
-        hub_id = n_comm * n_per_comm + h
-        for c in range(n_comm):
-            for i in range(n_per_comm):
-                if rng.random() < 0.05:
-                    edges.append((hub_id, c*n_per_comm+i))
-                    edges.append((c*n_per_comm+i, hub_id))
-    edge_index = torch.tensor(edges, dtype=torch.long).t().contiguous()
-
-    # 特征：类别 one-hot + 噪声
-    feat_dim = n_comm + n_hub + 20
-    X = np.zeros((N, feat_dim))
-    for i in range(N):
-        X[i, labels[i]] = 1.0
-    X += rng.normal(0, 0.1, X.shape)
-
-    perm = rng.permutation(N)
-    n_train = int(0.5 * N); n_val = int(0.2 * N)
-    train_mask = torch.zeros(N, dtype=torch.bool); train_mask[perm[:n_train]] = True
-    val_mask = torch.zeros(N, dtype=torch.bool); val_mask[perm[n_train:n_train+n_val]] = True
-    test_mask = torch.zeros(N, dtype=torch.bool); test_mask[perm[n_train+n_val:]] = True
-
-    return Data(x=torch.tensor(X, dtype=torch.float),
-                edge_index=edge_index,
-                y=torch.tensor(labels, dtype=torch.long),
-                train_mask=train_mask, val_mask=val_mask, test_mask=test_mask)
+def load_dataset(name):
+    if name == 'Cora':
+        data = Planetoid(root='/tmp/Cora', name='Cora')[0]
+    elif name == 'Chameleon':
+        data = WikipediaNetwork(root='/tmp/Wiki', name='chameleon')[0]
+    data = data.to(device)
+    data.edge_index = to_undirected(data.edge_index)
+    data.edge_index, _ = remove_self_loops(data.edge_index)
+    if data.x.is_sparse: data.x = data.x.to_dense()
+    data.x = torch.nan_to_num(data.x).float()
+    data.y = data.y.long()
+    if data.train_mask.dim() > 1:
+        data.train_mask = data.train_mask[:, 0]
+        data.val_mask = data.val_mask[:, 0]
+        data.test_mask = data.test_mask[:, 0]
+    return data
 
 # ============================================================
 # 实验
 # ============================================================
 SEEDS = [0, 1, 2]
-MODELS = {
-    'GCN-Uniform': GCNUniform,
-    'GCN-Euclidean': GCNEuclidean,
-    'GCN-Bergman': GCNBergman,
-}
+all_results = {}
 
-# --- Cora ---
-print('\n' + '='*60)
-print('Cora')
-print('='*60)
-cora = Planetoid(root='/tmp/Cora', name='Cora')[0].to(device)
-cora.edge_index = to_undirected(cora.edge_index)
-cora.edge_index, _ = remove_self_loops(cora.edge_index)
-if cora.x.is_sparse: cora.x = cora.x.to_dense()
-cora.x = torch.nan_to_num(cora.x).float()
-print(f'  nodes={cora.num_nodes}, edges={cora.num_edges}, classes={int(cora.y.max())+1}')
+for ds_name in ['Cora', 'Chameleon']:
+    data = load_dataset(ds_name)
+    N = data.num_nodes
+    num_classes = int(data.y.max()) + 1
+    tau = mcdiarmid_threshold(N, delta=0.05, c=3.0)
+    print(f'\n{"="*70}\n{ds_name}: N={N}, classes={num_classes}, τ={tau:.4f}\n{"="*70}')
 
-cora_results = {}
-for name, cls in MODELS.items():
-    accs = [train_eval(cls(cora.x.shape[1], 64, int(cora.y.max())+1, 2), cora, seed=s) for s in SEEDS]
-    cora_results[name] = (np.mean(accs), np.std(accs))
-    print(f'  {name:>14}: {np.mean(accs):.4f} ± {np.std(accs):.4f}')
+    # 固定深度
+    for L in [2, 4, 8]:
+        accs = []
+        for s in SEEDS:
+            acc, _ = train_eval(FixedGCN(data.x.shape[1], 64, num_classes, L), data, seed=s)
+            accs.append(acc)
+        all_results[(ds_name, f'Fixed L={L}')] = (np.mean(accs), np.std(accs), L)
+        print(f'  Fixed L={L}: test={np.mean(accs):.4f} ± {np.std(accs):.4f}')
 
-# --- 合成枢纽图 ---
-print('\n' + '='*60)
-print('合成枢纽图（5社区 + 5枢纽）')
-print('='*60)
-hub = make_hub_graph().to(device)
-print(f'  nodes={hub.num_nodes}, edges={hub.num_edges}, classes={int(hub.y.max())+1}')
-
-hub_results = {}
-for name, cls in MODELS.items():
-    accs = [train_eval(cls(hub.x.shape[1], 64, int(hub.y.max())+1, 2), hub, seed=s) for s in SEEDS]
-    hub_results[name] = (np.mean(accs), np.std(accs))
-    print(f'  {name:>14}: {np.mean(accs):.4f} ± {np.std(accs):.4f}')
+    # 自适应深度
+    for max_L in [8, 16]:
+        accs, depths = [], []
+        for s in SEEDS:
+            acc, depth = train_eval(AdaptiveGCN(data.x.shape[1], 64, num_classes, max_L, tau), data, seed=s)
+            accs.append(acc); depths.append(depth)
+        all_results[(ds_name, f'Adaptive max_L={max_L}')] = (np.mean(accs), np.std(accs), np.mean(depths))
+        print(f'  Adaptive max_L={max_L}: test={np.mean(accs):.4f} ± {np.std(accs):.4f}, '
+              f'avg_depth={np.mean(depths):.1f} ({depths})')
 
 # ============================================================
-# 汇总 + 柱状图
+# 逐层 delta 诊断：跑一个训练好的模型，看每层的 delta 和阈值的关系
+# ============================================================
+print('\n\n================ 逐层 delta 诊断 ================')
+for ds_name in ['Cora', 'Chameleon']:
+    data = load_dataset(ds_name)
+    N = data.num_nodes
+    num_classes = int(data.y.max()) + 1
+    tau = mcdiarmid_threshold(N, delta=0.05, c=3.0)
+    torch.manual_seed(0); np.random.seed(0)
+    model = AdaptiveGCN(data.x.shape[1], 64, num_classes, max_layers=16, threshold=tau).to(device)
+    opt = torch.optim.Adam(model.parameters(), lr=0.01, weight_decay=5e-4)
+    for _ in range(200):
+        model.train(); opt.zero_grad()
+        out, _ = model(data.x, data.edge_index)
+        loss = F.cross_entropy(out[data.train_mask], data.y[data.train_mask])
+        loss.backward(); opt.step()
+    model.eval()
+    with torch.no_grad():
+        _, depth, deltas = model(data.x, data.edge_index, record_deltas=True)
+    print(f'\n{ds_name}: τ={tau:.4f}, 实际停止于第 {depth} 层')
+    for i, d in enumerate(deltas):
+        marker = ' <-- STOP' if d < tau and i == len(deltas) - 1 else ''
+        print(f'  layer {i+2:>2}: delta={d:.4f}{marker}')
+
+# ============================================================
+# 汇总
 # ============================================================
 print('\n\n================ 汇总 ================')
-print(f"{'Dataset':>14} {'Model':>14} {'Test Acc':>18}")
-for ds_name, res in [('Cora', cora_results), ('HubGraph', hub_results)]:
-    for name in MODELS:
-        m, s = res[name]
-        print(f"{ds_name:>14} {name:>14} {m:.4f} ± {s:.4f}")
-
-fig, axes = plt.subplots(1, 2, figsize=(14, 5))
-for ax, (ds_name, res) in zip(axes, [('Cora', cora_results), ('Hub Graph', hub_results)]):
-    names = list(MODELS.keys())
-    means = [res[n][0] for n in names]
-    stds = [res[n][1] for n in names]
-    colors = ['tab:blue', 'tab:green', 'tab:orange']
-    bars = ax.bar(names, means, yerr=stds, capsize=5, color=colors)
-    ax.set_ylabel('Test Accuracy')
-    ax.set_title(ds_name)
-    ax.set_ylim(0, 1)
-    for b, m in zip(bars, means):
-        ax.text(b.get_x()+b.get_width()/2, m+0.02, f'{m:.3f}', ha='center', fontsize=9)
-plt.tight_layout()
-plt.savefig('/tmp/bergman_vs_baselines.png', dpi=150)
-plt.show()
-print('\n图已保存到 /tmp/bergman_vs_baselines.png')
+print(f"{'Dataset':>10} {'Model':>22} {'TestAcc':>18} {'Depth':>8}")
+for (ds, model_name), (m, s, d) in all_results.items():
+    print(f"{ds:>10} {model_name:>22} {m:.4f} ± {s:.4f} {d:>8.1f}")
