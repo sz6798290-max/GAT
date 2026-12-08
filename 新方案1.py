@@ -1,193 +1,192 @@
-import torch
-import torch.nn.functional as F
-from torch_geometric.datasets import TUDataset
-from torch_geometric.loader import DataLoader
-from torch_geometric.nn import GINConv, GCNConv, GATConv, global_add_pool, global_mean_pool
 import numpy as np
-from sklearn.model_selection import train_test_split
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from scipy.cluster.hierarchy import linkage, cophenet
+from scipy.spatial.distance import squareform
+from sklearn.decomposition import PCA
+from torch_geometric.datasets import Planetoid
+from torch_geometric.data import Data
+from torch_geometric.nn import GCNConv
+from torch_geometric.utils import to_undirected, remove_self_loops
 
-torch.manual_seed(0)
-np.random.seed(0)
 device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 print(f'Using device: {device}')
 
 # ============================================================
-# 三个架构
+# p-adic 风格层次权重：对特征做层次聚类，用 cophenetic 距离
 # ============================================================
-class GIN(torch.nn.Module):
-    def __init__(self, in_dim, hidden, out_dim, n_layers=3):
-        super().__init__()
-        self.convs = torch.nn.ModuleList()
-        self.bns = torch.nn.ModuleList()
-        for i in range(n_layers):
-            dim_in = in_dim if i == 0 else hidden
-            mlp = torch.nn.Sequential(
-                torch.nn.Linear(dim_in, hidden), torch.nn.ReLU(),
-                torch.nn.Linear(hidden, hidden))
-            self.convs.append(GINConv(mlp))
-            self.bns.append(torch.nn.BatchNorm1d(hidden))
-        self.fc = torch.nn.Linear(hidden, out_dim)
-    def forward(self, x, edge_index, batch):
-        for conv, bn in zip(self.convs, self.bns):
-            x = F.relu(bn(conv(x, edge_index)))
-        return self.fc(global_add_pool(x, batch))
-
-class GCN(torch.nn.Module):
-    def __init__(self, in_dim, hidden, out_dim, n_layers=3):
-        super().__init__()
-        self.convs = torch.nn.ModuleList()
-        self.bns = torch.nn.ModuleList()
-        for i in range(n_layers):
-            dim_in = in_dim if i == 0 else hidden
-            self.convs.append(GCNConv(dim_in, hidden))
-            self.bns.append(torch.nn.BatchNorm1d(hidden))
-        self.fc = torch.nn.Linear(hidden, out_dim)
-    def forward(self, x, edge_index, batch):
-        for conv, bn in zip(self.convs, self.bns):
-            x = F.relu(bn(conv(x, edge_index)))
-        return self.fc(global_add_pool(x, batch))
-
-class GAT(torch.nn.Module):
-    def __init__(self, in_dim, hidden, out_dim, n_layers=3, heads=4):
-        super().__init__()
-        self.convs = torch.nn.ModuleList()
-        self.bns = torch.nn.ModuleList()
-        for i in range(n_layers):
-            dim_in = in_dim if i == 0 else hidden * heads
-            self.convs.append(GATConv(dim_in, hidden, heads=heads, concat=True))
-            self.bns.append(torch.nn.BatchNorm1d(hidden * heads))
-        self.fc = torch.nn.Linear(hidden * heads, out_dim)
-    def forward(self, x, edge_index, batch):
-        for conv, bn in zip(self.convs, self.bns):
-            x = F.relu(bn(conv(x, edge_index)))
-        return self.fc(global_mean_pool(x, batch))
+def compute_hierarchical_weights(X, edge_index, method='average', max_dim=128):
+    """对节点特征做层次聚类，用 cophenetic 距离转为边权重：
+       共享祖先越深（cophenetic 距离越小）=> 权重越大。"""
+    X_np = X.detach().cpu().numpy()
+    if X_np.shape[1] > max_dim:
+        X_np = PCA(n_components=max_dim, random_state=0).fit_transform(X_np)
+    Z = linkage(X_np, method=method)
+    _, coph_condensed = cophenet(Z)
+    coph = squareform(coph_condensed)
+    max_coph = coph.max() + 1e-8
+    row, col = edge_index.cpu().numpy()
+    d = coph[row, col]
+    w = 1.0 - d / max_coph
+    w = np.clip(w, 1e-3, 1.0)
+    return torch.tensor(w, dtype=torch.float, device=edge_index.device)
 
 # ============================================================
-# 训练与评估
+# GCN 与 MLP
 # ============================================================
-def train_model(model, train_loader, epochs=80, lr=0.01):
-    opt = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=5e-4)
-    model.train()
+class GCN(nn.Module):
+    def __init__(self, in_dim, hidden, out_dim, n_layers=2):
+        super().__init__()
+        self.convs = nn.ModuleList()
+        self.convs.append(GCNConv(in_dim, hidden))
+        for _ in range(n_layers - 2):
+            self.convs.append(GCNConv(hidden, hidden))
+        self.convs.append(GCNConv(hidden, out_dim))
+    def forward(self, x, edge_index, edge_weight=None):
+        for i, conv in enumerate(self.convs):
+            x = conv(x, edge_index, edge_weight=edge_weight)
+            if i < len(self.convs) - 1:
+                x = F.relu(x)
+                x = F.dropout(x, p=0.5, training=self.training)
+        return x
+
+class MLP(nn.Module):
+    def __init__(self, in_dim, hidden, out_dim):
+        super().__init__()
+        self.fc1 = nn.Linear(in_dim, hidden)
+        self.fc2 = nn.Linear(hidden, out_dim)
+    def forward(self, x):
+        x = F.relu(self.fc1(x))
+        x = F.dropout(x, p=0.5, training=self.training)
+        return self.fc2(x)
+
+def train_eval_gcn(data, use_weight, seed=0, epochs=200, lr=0.01, wd=5e-4):
+    torch.manual_seed(seed); np.random.seed(seed)
+    model = GCN(data.x.shape[1], 64, int(data.y.max())+1, n_layers=2).to(device)
+    opt = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=wd)
+    ew = compute_hierarchical_weights(data.x, data.edge_index) if use_weight else None
+    best_val, best_test = 0, 0
     for _ in range(epochs):
-        for batch in train_loader:
-            batch = batch.to(device)
-            opt.zero_grad()
-            out = model(batch.x, batch.edge_index, batch.batch)
-            loss = F.cross_entropy(out, batch.y)
-            loss.backward()
-            opt.step()
+        model.train(); opt.zero_grad()
+        out = model(data.x, data.edge_index, edge_weight=ew)
+        loss = F.cross_entropy(out[data.train_mask], data.y[data.train_mask])
+        loss.backward(); opt.step()
+        model.eval()
+        with torch.no_grad():
+            out = model(data.x, data.edge_index, edge_weight=ew)
+            val = (out[data.val_mask].argmax(1) == data.y[data.val_mask]).float().mean().item()
+            if val > best_val:
+                best_val = val
+                best_test = (out[data.test_mask].argmax(1) == data.y[data.test_mask]).float().mean().item()
+    return best_test
 
-def predict_single(model, data):
-    model.eval()
-    with torch.no_grad():
-        batch = torch.zeros(data.x.size(0), dtype=torch.long, device=data.x.device)
-        return model(data.x, data.edge_index, batch).argmax(1).item()
-
-def eval_accuracy(model, loader):
-    model.eval()
-    correct, total = 0, 0
-    with torch.no_grad():
-        for batch in loader:
-            batch = batch.to(device)
-            pred = model(batch.x, batch.edge_index, batch.batch).argmax(1)
-            correct += (pred == batch.y).sum().item()
-            total += batch.y.size(0)
-    return correct / total
-
-# ============================================================
-# 置换
-# ============================================================
-def permute_features(data, seed):
-    g = torch.Generator().manual_seed(seed)
-    perm = torch.randperm(data.x.size(0), generator=g)
-    new = data.clone()
-    new.x = data.x[perm]
-    return new
-
-def permute_structure(data, seed):
-    g = torch.Generator().manual_seed(seed)
-    n = data.x.size(0)
-    num_edges = data.edge_index.size(1) // 2
-    if num_edges == 0:
-        return data.clone()
-    src = torch.randint(0, n, (num_edges,), generator=g)
-    dst = torch.randint(0, n, (num_edges,), generator=g)
-    mask = src != dst
-    src, dst = src[mask], dst[mask]
-    edge_index = torch.stack([torch.cat([src, dst]), torch.cat([dst, src])], dim=0)
-    new = data.clone()
-    new.edge_index = edge_index
-    return new
-
-def flip_rate(model, data_list, permute_fn, n_perm=5):
-    flips, total = 0, 0
-    for data in data_list:
-        data = data.to(device)
-        orig = predict_single(model, data)
-        for k in range(n_perm):
-            pd = permute_fn(data, seed=1000 * k + 7).to(device)
-            if predict_single(model, pd) != orig:
-                flips += 1
-            total += 1
-    return flips / total
+def train_eval_mlp(data, seed=0, epochs=200, lr=0.01, wd=5e-4):
+    torch.manual_seed(seed)
+    model = MLP(data.x.shape[1], 64, int(data.y.max())+1).to(device)
+    opt = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=wd)
+    best_val, best_test = 0, 0
+    for _ in range(epochs):
+        model.train(); opt.zero_grad()
+        out = model(data.x)
+        loss = F.cross_entropy(out[data.train_mask], data.y[data.train_mask])
+        loss.backward(); opt.step()
+        model.eval()
+        with torch.no_grad():
+            out = model(data.x)
+            val = (out[data.val_mask].argmax(1) == data.y[data.val_mask]).float().mean().item()
+            if val > best_val:
+                best_val = val
+                best_test = (out[data.test_mask].argmax(1) == data.y[data.test_mask]).float().mean().item()
+    return best_test
 
 # ============================================================
-# 主流程
+# 合成图：嵌套随机块模型（严格层次结构）
 # ============================================================
-DATASETS = ['MUTAG', 'PROTEINS', 'IMDB-BINARY', 'NCI1']
-MODELS = {'GIN': GIN, 'GCN': GCN, 'GAT': GAT}
-all_results = []
+def lcp_bits(a, b, levels):
+    if a == b:
+        return levels
+    for k in range(1, levels + 1):
+        if (a >> k) == (b >> k):
+            return levels - k
+    return 0
 
-for ds_name in DATASETS:
-    print(f'\n{"="*70}\n{ds_name}\n{"="*70}')
-    dataset = TUDataset(root='/tmp/TU', name=ds_name)
-    num_classes = dataset.num_classes
+def make_nested_sbm(levels=3, fanout=2, n_per_leaf=20,
+                    p_within=0.3, p_between=0.005,
+                    noise=1.5, feat_dim=16, seed=0):
+    rng = np.random.default_rng(seed)
+    n_leaves = fanout ** levels
+    N = n_leaves * n_per_leaf
+    leaf_of = np.repeat(np.arange(n_leaves), n_per_leaf)
 
-    # 关键修复：x 为 None 时，用 num_nodes 补全 1 维常数特征
-    if dataset.num_node_features == 0:
-        print(f'  [无节点特征，补 1 维全 1 常数特征]')
-        for i in range(len(dataset)):
-            data = dataset[i]
-            n = data.num_nodes
-            data.x = torch.ones(n, 1, dtype=torch.float)
-        in_dim = 1
-    else:
-        in_dim = dataset.num_node_features
+    # 特征：按层级生成（共享父节点的叶子特征更相似）
+    feat = np.zeros((n_leaves, feat_dim))
+    for level in range(levels):
+        step = fanout ** (levels - level - 1)
+        n_anc = n_leaves // step
+        anc_mean = rng.normal(0, 1.0, (n_anc, feat_dim))
+        for l in range(n_leaves):
+            feat[l] += anc_mean[l // step]
+    feat = feat / levels
+    X = feat[leaf_of] + noise * rng.normal(0, 1, (N, feat_dim))
 
-    print(f'  {len(dataset)} graphs, {num_classes} classes, feat_dim={in_dim}')
+    # 边：概率由共享祖先深度决定
+    edges = []
+    for i in range(N):
+        for j in range(i+1, N):
+            depth = lcp_bits(leaf_of[i], leaf_of[j], levels)
+            p = p_between + (p_within - p_between) * (depth / levels)
+            if rng.random() < p:
+                edges.append((i, j)); edges.append((j, i))
+    edge_index = torch.tensor(edges, dtype=torch.long).t().contiguous() if edges else torch.zeros((2,0), dtype=torch.long)
 
-    indices = list(range(len(dataset)))
-    labels = [dataset[i].y.item() for i in indices]
-    train_idx, test_idx = train_test_split(indices, test_size=0.2, stratify=labels, random_state=0)
-    train_set = [dataset[i] for i in train_idx]
-    test_set = [dataset[i] for i in test_idx]
-    train_loader = DataLoader(train_set, batch_size=32, shuffle=True)
-    test_loader = DataLoader(test_set, batch_size=32, shuffle=False)
+    labels = torch.tensor(leaf_of, dtype=torch.long)
+    X_t = torch.tensor(X, dtype=torch.float)
 
-    for model_name, model_cls in MODELS.items():
-        print(f'\n  --- {model_name} ---')
-        torch.manual_seed(0); np.random.seed(0)
-        model = model_cls(in_dim, 64, num_classes).to(device)
-        train_model(model, train_loader, epochs=80, lr=0.01)
-        acc = eval_accuracy(model, test_loader)
-        feat_flip = flip_rate(model, test_set, permute_features, n_perm=5)
-        struct_flip = flip_rate(model, test_set, permute_structure, n_perm=5)
-        print(f'    Test Acc = {acc:.4f} | Feat Flip = {feat_flip:.4f} | Struct Flip = {struct_flip:.4f}')
-        all_results.append((ds_name, model_name, in_dim, acc, feat_flip, struct_flip))
+    perm = torch.randperm(N)
+    n_train = int(0.6 * N); n_val = int(0.2 * N)
+    train_mask = torch.zeros(N, dtype=torch.bool); train_mask[perm[:n_train]] = True
+    val_mask = torch.zeros(N, dtype=torch.bool); val_mask[perm[n_train:n_train+n_val]] = True
+    test_mask = torch.zeros(N, dtype=torch.bool); test_mask[perm[n_train+n_val:]] = True
+
+    return Data(x=X_t, edge_index=edge_index, y=labels,
+                train_mask=train_mask, val_mask=val_mask, test_mask=test_mask)
 
 # ============================================================
-# 汇总表
+# 实验 1：Cora
 # ============================================================
-print('\n\n' + '=' * 90)
-print('汇总：图级别 GNN 的信息源依赖（Feat Flip vs Struct Flip）')
-print('=' * 90)
-print(f"{'Dataset':>14} {'Model':>6} {'FeatDim':>8} {'TestAcc':>9} {'FeatFlip':>10} {'StructFlip':>12} {'主导':>10}")
-print('-' * 90)
-for ds, m, fd, acc, ff, sf in all_results:
-    if ff > sf + 0.1:
-        dom = '特征'
-    elif sf > ff + 0.1:
-        dom = '结构'
-    else:
-        dom = '相当'
-    print(f"{ds:>14} {m:>6} {fd:>8} {acc:>9.4f} {ff:>10.4f} {sf:>12.4f} {dom:>10}")
+print('\n' + '='*60)
+print('Cora（标准节点分类）')
+print('='*60)
+cora = Planetoid(root='/tmp/Cora', name='Cora')[0].to(device)
+cora.edge_index = to_undirected(cora.edge_index)
+cora.edge_index, _ = remove_self_loops(cora.edge_index)
+if cora.x.is_sparse:
+    cora.x = cora.x.to_dense()
+cora.x = torch.nan_to_num(cora.x).float()
+print(f'  nodes={cora.num_nodes}, edges={cora.num_edges}, classes={int(cora.y.max())+1}')
+
+cora_mlp = np.mean([train_eval_mlp(cora, seed=s) for s in [0,1,2]])
+cora_std = np.mean([train_eval_gcn(cora, use_weight=False, seed=s) for s in [0,1,2]])
+cora_wgt = np.mean([train_eval_gcn(cora, use_weight=True,  seed=s) for s in [0,1,2]])
+print(f'  MLP           : {cora_mlp:.4f}')
+print(f'  GCN (uniform) : {cora_std:.4f}')
+print(f'  GCN (p-adic w): {cora_wgt:.4f}')
+print(f'  Δ (weighted - uniform): {cora_wgt - cora_std:+.4f}')
+
+# ============================================================
+# 实验 2：嵌套随机块模型
+# ============================================================
+print('\n' + '='*60)
+print('嵌套随机块模型（严格层次结构）')
+print('='*60)
+sbm = make_nested_sbm().to(device)
+print(f'  nodes={sbm.num_nodes}, edges={sbm.num_edges}, classes={int(sbm.y.max())+1}')
+
+sbm_mlp = np.mean([train_eval_mlp(sbm, seed=s) for s in [0,1,2]])
+sbm_std = np.mean([train_eval_gcn(sbm, use_weight=False, seed=s) for s in [0,1,2]])
+sbm_wgt = np.mean([train_eval_gcn(sbm, use_weight=True,  seed=s) for s in [0,1,2]])
+print(f'  MLP           : {sbm_mlp:.4f}')
+print(f'  GCN (uniform) : {sbm_std:.4f}')
+print(f'  GCN (p-adic w): {sbm_wgt:.4f}')
+print(f'  Δ (weighted - uniform): {sbm_wgt - sbm_std:+.4f}')
