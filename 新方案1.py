@@ -142,14 +142,17 @@ for ds_name in DATASETS:
     print(f'\n{"="*70}\n{ds_name}\n{"="*70}')
     dataset = TUDataset(root='/tmp/TU', name=ds_name)
     num_classes = dataset.num_classes
-    in_dim = dataset.num_node_features
 
-    # 关键修复：无特征数据集补一列全1常数特征
-    if in_dim == 0:
+    # 关键修复：x 为 None 时，用 num_nodes 补全 1 维常数特征
+    if dataset.num_node_features == 0:
         print(f'  [无节点特征，补 1 维全 1 常数特征]')
         for i in range(len(dataset)):
-            dataset[i].x = torch.ones(dataset[i].x.size(0), 1, dtype=torch.float)
+            data = dataset[i]
+            n = data.num_nodes
+            data.x = torch.ones(n, 1, dtype=torch.float)
         in_dim = 1
+    else:
+        in_dim = dataset.num_node_features
 
     print(f'  {len(dataset)} graphs, {num_classes} classes, feat_dim={in_dim}')
 
