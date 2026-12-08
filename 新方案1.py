@@ -14,16 +14,15 @@ device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 print(f'Using device: {device}')
 
 # ============================================================
-# p-adic 风格层次权重：对特征做层次聚类，用 cophenetic 距离
+# p-adic 风格层次权重
 # ============================================================
 def compute_hierarchical_weights(X, edge_index, method='average', max_dim=128):
-    """对节点特征做层次聚类，用 cophenetic 距离转为边权重：
-       共享祖先越深（cophenetic 距离越小）=> 权重越大。"""
     X_np = X.detach().cpu().numpy()
     if X_np.shape[1] > max_dim:
         X_np = PCA(n_components=max_dim, random_state=0).fit_transform(X_np)
     Z = linkage(X_np, method=method)
-    _, coph_condensed = cophenet(Z)
+    result = cophenet(Z)
+    coph_condensed = result[1] if isinstance(result, tuple) else result
     coph = squareform(coph_condensed)
     max_coph = coph.max() + 1e-8
     row, col = edge_index.cpu().numpy()
@@ -101,7 +100,7 @@ def train_eval_mlp(data, seed=0, epochs=200, lr=0.01, wd=5e-4):
     return best_test
 
 # ============================================================
-# 合成图：嵌套随机块模型（严格层次结构）
+# 合成图：嵌套随机块模型
 # ============================================================
 def lcp_bits(a, b, levels):
     if a == b:
@@ -119,7 +118,6 @@ def make_nested_sbm(levels=3, fanout=2, n_per_leaf=20,
     N = n_leaves * n_per_leaf
     leaf_of = np.repeat(np.arange(n_leaves), n_per_leaf)
 
-    # 特征：按层级生成（共享父节点的叶子特征更相似）
     feat = np.zeros((n_leaves, feat_dim))
     for level in range(levels):
         step = fanout ** (levels - level - 1)
@@ -130,7 +128,6 @@ def make_nested_sbm(levels=3, fanout=2, n_per_leaf=20,
     feat = feat / levels
     X = feat[leaf_of] + noise * rng.normal(0, 1, (N, feat_dim))
 
-    # 边：概率由共享祖先深度决定
     edges = []
     for i in range(N):
         for j in range(i+1, N):
