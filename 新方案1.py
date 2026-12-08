@@ -5,16 +5,14 @@ import torch.nn.functional as F
 from scipy.cluster.hierarchy import linkage, cophenet
 from scipy.spatial.distance import squareform
 from sklearn.decomposition import PCA
-from torch_geometric.datasets import Planetoid
 from torch_geometric.data import Data
 from torch_geometric.nn import GCNConv
-from torch_geometric.utils import to_undirected, remove_self_loops
 
 device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 print(f'Using device: {device}')
 
 # ============================================================
-# p-adic 风格层次权重
+# p-adic 层次权重
 # ============================================================
 def compute_hierarchical_weights(X, edge_index, method='average', max_dim=128):
     X_np = X.detach().cpu().numpy()
@@ -32,7 +30,7 @@ def compute_hierarchical_weights(X, edge_index, method='average', max_dim=128):
     return torch.tensor(w, dtype=torch.float, device=edge_index.device)
 
 # ============================================================
-# GCN 与 MLP
+# GCN
 # ============================================================
 class GCN(nn.Module):
     def __init__(self, in_dim, hidden, out_dim, n_layers=2):
@@ -49,16 +47,6 @@ class GCN(nn.Module):
                 x = F.relu(x)
                 x = F.dropout(x, p=0.5, training=self.training)
         return x
-
-class MLP(nn.Module):
-    def __init__(self, in_dim, hidden, out_dim):
-        super().__init__()
-        self.fc1 = nn.Linear(in_dim, hidden)
-        self.fc2 = nn.Linear(hidden, out_dim)
-    def forward(self, x):
-        x = F.relu(self.fc1(x))
-        x = F.dropout(x, p=0.5, training=self.training)
-        return self.fc2(x)
 
 def train_eval_gcn(data, use_weight, seed=0, epochs=200, lr=0.01, wd=5e-4):
     torch.manual_seed(seed); np.random.seed(seed)
@@ -80,27 +68,8 @@ def train_eval_gcn(data, use_weight, seed=0, epochs=200, lr=0.01, wd=5e-4):
                 best_test = (out[data.test_mask].argmax(1) == data.y[data.test_mask]).float().mean().item()
     return best_test
 
-def train_eval_mlp(data, seed=0, epochs=200, lr=0.01, wd=5e-4):
-    torch.manual_seed(seed)
-    model = MLP(data.x.shape[1], 64, int(data.y.max())+1).to(device)
-    opt = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=wd)
-    best_val, best_test = 0, 0
-    for _ in range(epochs):
-        model.train(); opt.zero_grad()
-        out = model(data.x)
-        loss = F.cross_entropy(out[data.train_mask], data.y[data.train_mask])
-        loss.backward(); opt.step()
-        model.eval()
-        with torch.no_grad():
-            out = model(data.x)
-            val = (out[data.val_mask].argmax(1) == data.y[data.val_mask]).float().mean().item()
-            if val > best_val:
-                best_val = val
-                best_test = (out[data.test_mask].argmax(1) == data.y[data.test_mask]).float().mean().item()
-    return best_test
-
 # ============================================================
-# 合成图：嵌套随机块模型
+# 嵌套 SBM
 # ============================================================
 def lcp_bits(a, b, levels):
     if a == b:
@@ -117,7 +86,6 @@ def make_nested_sbm(levels=3, fanout=2, n_per_leaf=20,
     n_leaves = fanout ** levels
     N = n_leaves * n_per_leaf
     leaf_of = np.repeat(np.arange(n_leaves), n_per_leaf)
-
     feat = np.zeros((n_leaves, feat_dim))
     for level in range(levels):
         step = fanout ** (levels - level - 1)
@@ -139,51 +107,72 @@ def make_nested_sbm(levels=3, fanout=2, n_per_leaf=20,
 
     labels = torch.tensor(leaf_of, dtype=torch.long)
     X_t = torch.tensor(X, dtype=torch.float)
-
     perm = torch.randperm(N)
     n_train = int(0.6 * N); n_val = int(0.2 * N)
     train_mask = torch.zeros(N, dtype=torch.bool); train_mask[perm[:n_train]] = True
     val_mask = torch.zeros(N, dtype=torch.bool); val_mask[perm[n_train:n_train+n_val]] = True
     test_mask = torch.zeros(N, dtype=torch.bool); test_mask[perm[n_train+n_val:]] = True
-
     return Data(x=X_t, edge_index=edge_index, y=labels,
                 train_mask=train_mask, val_mask=val_mask, test_mask=test_mask)
 
 # ============================================================
-# 实验 1：Cora
+# 实验一：多种子稳定性（默认层次设定）
 # ============================================================
 print('\n' + '='*60)
-print('Cora（标准节点分类）')
+print('实验一：嵌套SBM 多种子稳定性 (5 seeds)')
 print('='*60)
-cora = Planetoid(root='/tmp/Cora', name='Cora')[0].to(device)
-cora.edge_index = to_undirected(cora.edge_index)
-cora.edge_index, _ = remove_self_loops(cora.edge_index)
-if cora.x.is_sparse:
-    cora.x = cora.x.to_dense()
-cora.x = torch.nan_to_num(cora.x).float()
-print(f'  nodes={cora.num_nodes}, edges={cora.num_edges}, classes={int(cora.y.max())+1}')
 
-cora_mlp = np.mean([train_eval_mlp(cora, seed=s) for s in [0,1,2]])
-cora_std = np.mean([train_eval_gcn(cora, use_weight=False, seed=s) for s in [0,1,2]])
-cora_wgt = np.mean([train_eval_gcn(cora, use_weight=True,  seed=s) for s in [0,1,2]])
-print(f'  MLP           : {cora_mlp:.4f}')
-print(f'  GCN (uniform) : {cora_std:.4f}')
-print(f'  GCN (p-adic w): {cora_wgt:.4f}')
-print(f'  Δ (weighted - uniform): {cora_wgt - cora_std:+.4f}')
-
-# ============================================================
-# 实验 2：嵌套随机块模型
-# ============================================================
-print('\n' + '='*60)
-print('嵌套随机块模型（严格层次结构）')
-print('='*60)
+SEEDS = [0, 1, 2, 3, 4]
 sbm = make_nested_sbm().to(device)
 print(f'  nodes={sbm.num_nodes}, edges={sbm.num_edges}, classes={int(sbm.y.max())+1}')
 
-sbm_mlp = np.mean([train_eval_mlp(sbm, seed=s) for s in [0,1,2]])
-sbm_std = np.mean([train_eval_gcn(sbm, use_weight=False, seed=s) for s in [0,1,2]])
-sbm_wgt = np.mean([train_eval_gcn(sbm, use_weight=True,  seed=s) for s in [0,1,2]])
-print(f'  MLP           : {sbm_mlp:.4f}')
-print(f'  GCN (uniform) : {sbm_std:.4f}')
-print(f'  GCN (p-adic w): {sbm_wgt:.4f}')
-print(f'  Δ (weighted - uniform): {sbm_wgt - sbm_std:+.4f}')
+std_accs, wgt_accs = [], []
+for s in SEEDS:
+    std_acc = train_eval_gcn(sbm, use_weight=False, seed=s)
+    wgt_acc = train_eval_gcn(sbm, use_weight=True,  seed=s)
+    std_accs.append(std_acc); wgt_accs.append(wgt_acc)
+    print(f'  seed={s}: uniform={std_acc:.4f}, p-adic={wgt_acc:.4f}, Δ={wgt_acc - std_acc:+.4f}')
+
+std_mean, std_std = np.mean(std_accs), np.std(std_accs)
+wgt_mean, wgt_std = np.mean(wgt_accs), np.std(wgt_accs)
+print(f'\n  GCN (uniform): {std_mean:.4f} ± {std_std:.4f}')
+print(f'  GCN (p-adic) : {wgt_mean:.4f} ± {wgt_std:.4f}')
+print(f'  Δ mean       : {wgt_mean - std_mean:+.4f}')
+
+# ============================================================
+# 实验二：层次强度扫描
+# ============================================================
+print('\n' + '='*60)
+print('实验二：层次强度扫描 (p_between 越小 = 层次越强)')
+print('='*60)
+
+# 固定 p_within=0.3，让 p_between 从 0.001（极强层次）到 0.05（弱层次）
+P_BETWEEN_LIST = [0.001, 0.01, 0.05]
+SCAN_SEEDS = [0, 1, 2]
+
+scan_results = []
+for pb in P_BETWEEN_LIST:
+    sbm_scan = make_nested_sbm(p_between=pb, seed=0).to(device)
+    n_edges = sbm_scan.num_edges
+    std_list, wgt_list = [], []
+    for s in SCAN_SEEDS:
+        std_list.append(train_eval_gcn(sbm_scan, use_weight=False, seed=s))
+        wgt_list.append(train_eval_gcn(sbm_scan, use_weight=True,  seed=s))
+    std_m = np.mean(std_list); wgt_m = np.mean(wgt_list)
+    scan_results.append((pb, n_edges, std_m, wgt_m, wgt_m - std_m))
+    print(f'  p_between={pb:.3f} | edges={n_edges:>4} | '
+          f'uniform={std_m:.4f} | p-adic={wgt_m:.4f} | Δ={wgt_m - std_m:+.4f}')
+
+# ============================================================
+# 汇总
+# ============================================================
+print('\n\n================ 汇总 ================')
+print('\n[实验一：多种子稳定性]')
+print(f'  uniform: {std_mean:.4f} ± {std_std:.4f}')
+print(f'  p-adic : {wgt_mean:.4f} ± {wgt_std:.4f}')
+print(f'  Δ      : {wgt_mean - std_mean:+.4f}')
+
+print('\n[实验二：层次强度扫描]')
+print(f"{'p_between':>12} {'#edges':>8} {'uniform':>10} {'p-adic':>10} {'Δ':>10}")
+for pb, ne, sm, wm, d in scan_results:
+    print(f"{pb:>12.3f} {ne:>8} {sm:>10.4f} {wm:>10.4f} {d:>+10.4f}")
