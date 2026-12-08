@@ -1,57 +1,81 @@
 import numpy as np
 import networkx as nx
+import torch
+from torch_geometric.datasets import Planetoid
+from torch_geometric.utils import to_networkx, to_undirected, remove_self_loops
+from sklearn.linear_model import LogisticRegression
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import StandardScaler
 
-def association_profile(G, node, max_dist=4):
-    """计算一个节点在关联方案下的关系剖面：每个距离上有多少个节点"""
-    dist = nx.single_source_shortest_path_length(G, node, cutoff=max_dist)
-    profile = np.zeros(max_dist + 1, dtype=int)
+# ============================================================
+# 加载 Cora，转成 NetworkX
+# ============================================================
+data = Planetoid(root='/tmp/Cora', name='Cora')[0]
+data.edge_index = to_undirected(data.edge_index)
+data.edge_index, _ = remove_self_loops(data.edge_index)
+G = to_networkx(data, to_undirected=True)
+labels = data.y.numpy()
+N = len(labels)
+
+# ============================================================
+# 关联方案剖面：每个节点在距离 0..K 上的节点数
+# ============================================================
+K = 4
+profiles = np.zeros((N, K + 1), dtype=float)
+for n in range(N):
+    dist = nx.single_source_shortest_path_length(G, n, cutoff=K)
     for d in dist.values():
-        profile[d] += 1
-    return profile
+        profiles[n, d] += 1
 
-def compare_profiles(G, nodes):
-    """比较不同节点的关联方案剖面和标准邻域平均的区分度"""
-    profiles = {n: association_profile(G, n) for n in nodes}
-    # 标准邻域平均：只看距离1的邻居数
-    standard = {n: np.array([len(list(G.neighbors(n)))]) for n in nodes}
-    
-    print(f"{'Node':>6} {'Association Profile':>30} {'Standard (deg)':>15}")
-    print("-" * 55)
-    for n in nodes:
-        print(f"{n:>6} {str(profiles[n]):>30} {str(standard[n]):>15}")
-    
-    # 计算剖面之间的区分度：两两距离的平均
-    prof_matrix = np.array([profiles[n] for n in nodes], dtype=float)
-    std_matrix = np.array([standard[n] for n in nodes], dtype=float)
-    
-    # 标准化后计算平均欧氏距离
-    prof_norm = prof_matrix / (prof_matrix.sum(axis=1, keepdims=True) + 1e-8)
-    std_norm = std_matrix / (std_matrix.sum(axis=1, keepdims=True) + 1e-8)
-    
-    def avg_pairwise_dist(mat):
-        n = mat.shape[0]
-        dists = []
-        for i in range(n):
-            for j in range(i+1, n):
-                dists.append(np.linalg.norm(mat[i] - mat[j]))
-        return np.mean(dists)
-    
-    prof_sep = avg_pairwise_dist(prof_norm)
-    std_sep = avg_pairwise_dist(std_norm)
-    
-    print(f"\n平均两两区分度 (越高越好):")
-    print(f"  关联方案剖面: {prof_sep:.4f}")
-    print(f"  标准邻居数  : {std_sep:.4f}")
-    print(f"  比值        : {prof_sep / (std_sep + 1e-8):.2f}x")
+# 归一化：除以总节点数，得到每个距离上的比例
+profiles = profiles / N
 
-# 测试：5节点路径图
-G = nx.path_graph(5)
-print("=" * 55)
-print("5节点路径图 (1-2-3-4-5)")
-print("=" * 55)
-compare_profiles(G, list(G.nodes()))
+print(f'Cora: {N} nodes, profile shape = {profiles.shape}')
+print(f'平均剖面（前5个节点）:\n{profiles[:5]}')
 
-print("\n" + "=" * 55)
-print("同一个图，但标准GNN在深层会把节点3和节点1混在一起")
-print("关联方案剖面显示它们在距离2/3/4上完全不同")
-print("=" * 55)
+# ============================================================
+# 用剖面特征做逻辑回归分类
+# ============================================================
+X_train, X_test, y_train, y_test = train_test_split(
+    profiles, labels, test_size=0.3, random_state=0, stratify=labels
+)
+scaler = StandardScaler()
+X_train_s = scaler.fit_transform(X_train)
+X_test_s = scaler.transform(X_test)
+
+clf = LogisticRegression(max_iter=1000, multi_class='multinomial')
+clf.fit(X_train_s, y_train)
+acc = clf.score(X_test_s, y_test)
+print(f'\n关联方案剖面 + 逻辑回归 测试准确率: {acc:.4f}')
+print(f'随机猜测基线 (1/7): {1/7:.4f}')
+
+# ============================================================
+# 对照：只用度数（标准 GCN 能直接看到的信息）
+# ============================================================
+degrees = np.array([G.degree(n) for n in range(N)]).reshape(-1, 1)
+X_train_d, X_test_d, _, _ = train_test_split(
+    degrees, labels, test_size=0.3, random_state=0, stratify=labels
+)
+scaler_d = StandardScaler()
+clf_d = LogisticRegression(max_iter=1000, multi_class='multinomial')
+clf_d.fit(scaler_d.fit_transform(X_train_d), y_train)
+acc_d = clf_d.score(scaler_d.transform(X_test_d), y_test)
+print(f'\n仅用度数 + 逻辑回归 测试准确率: {acc_d:.4f}')
+
+# ============================================================
+# 对照：随机噪声特征
+# ============================================================
+noise = np.random.randn(N, K + 1)
+X_train_n, X_test_n, _, _ = train_test_split(
+    noise, labels, test_size=0.3, random_state=0, stratify=labels
+)
+clf_n = LogisticRegression(max_iter=1000, multi_class='multinomial')
+clf_n.fit(X_train_n, y_train)
+acc_n = clf_n.score(X_test_n, y_test)
+print(f'\n随机噪声特征 + 逻辑回归 测试准确率: {acc_n:.4f}')
+
+print('\n' + '='*50)
+print('判断标准：')
+print(f'  关联方案剖面 ({acc:.4f}) 是否明显高于随机噪声 ({acc_n:.4f})？')
+print(f'  如果是，说明剖面携带了任务相关结构信息。')
+print('='*50)
