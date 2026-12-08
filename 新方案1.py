@@ -1,193 +1,164 @@
-import numpy as np
 import torch
 import torch.nn.functional as F
+from torch_geometric.datasets import TUDataset
 from torch_geometric.loader import DataLoader
-from torch_geometric.data import Data
-from torch_geometric.nn import GCNConv, global_mean_pool
+from torch_geometric.nn import GINConv, global_add_pool
+import numpy as np
+from sklearn.model_selection import train_test_split
 
 torch.manual_seed(0)
 np.random.seed(0)
+device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+print(f'Using device: {device}')
 
 # ============================================================
-# 1. 数据生成：6节点全部有信号，边缘分布相同，类别由联合依赖决定
+# GIN 模型
 # ============================================================
-def gen_data(n_per_class=200, N=6, d=20):
-    """每个样本的6个节点特征都从 N(0,1) 采样。
-    选一对节点 (i,j)，根据类别设置 x_j 对 x_i 的依赖：
-      Class 0: 独立（无依赖）
-      Class 1: x_j = x_i^2 - 1（二次，二阶相关为0，四阶非零）
-      Class 2: x_j = |x_i| - 0.8（绝对值，二阶相关为0，四阶非零）
-      Class 3: x_j = -x_i（线性负相关，二阶相关非零）
-    其余节点保持独立。"""
-    X_list, y_list = [], []
-    for c in range(4):
-        for _ in range(n_per_class):
-            X = np.random.randn(N, d)
-            if c > 0:
-                pair = np.random.choice(N, 2, replace=False)
-                i, j = pair[0], pair[1]
-                if c == 1:
-                    X[j] = X[i] ** 2 - 1.0 + 0.1 * np.random.randn(d)
-                elif c == 2:
-                    X[j] = np.abs(X[i]) - 0.8 + 0.1 * np.random.randn(d)
-                elif c == 3:
-                    X[j] = -X[i] + 0.1 * np.random.randn(d)
-            X_list.append(X)
-            y_list.append(c)
-    return X_list, y_list
-
-# ============================================================
-# 2. 两种亲和矩阵
-# ============================================================
-def corr_affinity(X):
-    Xc = X - X.mean(axis=1, keepdims=True)
-    cov = Xc @ Xc.T / X.shape[1]
-    std = np.sqrt(np.diag(cov)) + 1e-8
-    return np.abs(cov / np.outer(std, std))
-
-def cumulant_affinity(X):
-    """四阶交叉累积量 κ(i,i,j,j) = E[x_i²x_j²] - E[x_i²]E[x_j²] - 2E[x_i x_j]²"""
-    Xc = X - X.mean(axis=1, keepdims=True)
-    d = Xc.shape[1]
-    cov = Xc @ Xc.T / d
-    X2 = Xc ** 2
-    m22 = X2 @ X2.T / d
-    diag = np.diag(cov)
-    kappa = m22 - np.outer(diag, diag) - 2 * cov ** 2
-    return np.abs(kappa)
-
-def build_edge_index(A, k=3):
-    N = A.shape[0]
-    A = A.copy()
-    np.fill_diagonal(A, 0)
-    edges = []
-    for i in range(N):
-        idx = np.argsort(A[i])[-k:]
-        for j in idx:
-            if A[i, j] > 1e-4:
-                edges.append((i, int(j)))
-    if not edges:
-        return torch.zeros((2, 0), dtype=torch.long)
-    return torch.tensor(edges, dtype=torch.long).t().contiguous()
-
-# ============================================================
-# 3. 构建数据集
-# ============================================================
-X_list, y_list = gen_data(n_per_class=200)
-data_rel, data_cum = [], []
-for X, y in zip(X_list, y_list):
-    X_t = torch.tensor(X, dtype=torch.float)
-    y_t = torch.tensor([y], dtype=torch.long)
-    data_rel.append(Data(x=X_t, edge_index=build_edge_index(corr_affinity(X), k=3), y=y_t))
-    data_cum.append(Data(x=X_t, edge_index=build_edge_index(cumulant_affinity(X), k=3), y=y_t))
-
-n = len(data_rel)
-n_train = int(0.8 * n)
-train_idx = list(range(n_train))
-test_idx = list(range(n_train, n))
-
-# ============================================================
-# 4. 模型
-# ============================================================
-class GCN(torch.nn.Module):
-    def __init__(self, in_dim, hidden, out_dim):
+class GIN(torch.nn.Module):
+    def __init__(self, in_dim, hidden, out_dim, n_layers=3):
         super().__init__()
-        self.conv1 = GCNConv(in_dim, hidden)
-        self.conv2 = GCNConv(hidden, out_dim)
+        self.convs = torch.nn.ModuleList()
+        self.bns = torch.nn.ModuleList()
+        for i in range(n_layers):
+            dim_in = in_dim if i == 0 else hidden
+            mlp = torch.nn.Sequential(
+                torch.nn.Linear(dim_in, hidden),
+                torch.nn.ReLU(),
+                torch.nn.Linear(hidden, hidden)
+            )
+            self.convs.append(GINConv(mlp))
+            self.bns.append(torch.nn.BatchNorm1d(hidden))
+        self.fc = torch.nn.Linear(hidden, out_dim)
+
     def forward(self, x, edge_index, batch):
-        x = F.relu(self.conv1(x, edge_index))
-        x = F.dropout(x, p=0.3, training=self.training)
-        x = self.conv2(x, edge_index)
-        return global_mean_pool(x, batch)
-
-class MLP(torch.nn.Module):
-    def __init__(self, in_dim, hidden, out_dim):
-        super().__init__()
-        self.fc1 = torch.nn.Linear(in_dim, hidden)
-        self.fc2 = torch.nn.Linear(hidden, out_dim)
-    def forward(self, x, batch):
-        x = F.relu(self.fc1(x))
-        x = F.dropout(x, p=0.3, training=self.training)
-        x = self.fc2(x)
-        return global_mean_pool(x, batch)
+        for conv, bn in zip(self.convs, self.bns):
+            x = conv(x, edge_index)
+            x = bn(x)
+            x = F.relu(x)
+        x = global_add_pool(x, batch)
+        return self.fc(x)
 
 # ============================================================
-# 5. 训练
+# 训练与单图推理
 # ============================================================
-def train_eval(model, data_list, use_graph=True, epochs=150, lr=0.005):
-    opt = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=1e-3)
-    train_loader = DataLoader([data_list[i] for i in train_idx], batch_size=32, shuffle=True)
-    test_loader = DataLoader([data_list[i] for i in test_idx], batch_size=32, shuffle=False)
-    best_acc = 0
+def train_model(model, train_loader, epochs=100, lr=0.01):
+    opt = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=5e-4)
+    model.train()
     for epoch in range(epochs):
-        model.train()
         for batch in train_loader:
+            batch = batch.to(device)
             opt.zero_grad()
-            out = model(batch.x, batch.edge_index, batch.batch) if use_graph else model(batch.x, batch.batch)
-            loss = F.cross_entropy(out, batch.y.squeeze(-1))
+            out = model(batch.x, batch.edge_index, batch.batch)
+            loss = F.cross_entropy(out, batch.y)
             loss.backward()
             opt.step()
-        model.eval()
-        correct, total = 0, 0
-        with torch.no_grad():
-            for batch in test_loader:
-                out = model(batch.x, batch.edge_index, batch.batch) if use_graph else model(batch.x, batch.batch)
-                pred = out.argmax(1)
-                correct += (pred == batch.y.squeeze(-1)).sum().item()
-                total += batch.y.size(0)
-        best_acc = max(best_acc, correct / total)
-    return best_acc
 
-def eval_per_class(model, data_list, use_graph=True):
-    loader = DataLoader([data_list[i] for i in test_idx], batch_size=32, shuffle=False)
+def predict_single(model, data):
     model.eval()
-    correct = {c: 0 for c in range(4)}
-    total = {c: 0 for c in range(4)}
+    with torch.no_grad():
+        batch = torch.zeros(data.x.size(0), dtype=torch.long, device=data.x.device)
+        out = model(data.x, data.edge_index, batch)
+        return out.argmax(1).item()
+
+def eval_accuracy(model, loader):
+    model.eval()
+    correct, total = 0, 0
     with torch.no_grad():
         for batch in loader:
-            out = model(batch.x, batch.edge_index, batch.batch) if use_graph else model(batch.x, batch.batch)
+            batch = batch.to(device)
+            out = model(batch.x, batch.edge_index, batch.batch)
             pred = out.argmax(1)
-            y = batch.y.squeeze(-1)
-            for c in range(4):
-                m = (y == c)
-                correct[c] += (pred[m] == y[m]).sum().item()
-                total[c] += m.sum().item()
-    return {c: correct[c] / max(total[c], 1) for c in range(4)}
+            correct += (pred == batch.y).sum().item()
+            total += batch.y.size(0)
+    return correct / total
 
 # ============================================================
-# 6. 跑三个模型
+# 两种置换
 # ============================================================
-in_dim, hidden, out_dim = 20, 32, 4
-results = {}
+def permute_features(data, seed):
+    """结构不变，节点特征在节点之间随机重排"""
+    g = torch.Generator().manual_seed(seed)
+    perm = torch.randperm(data.x.size(0), generator=g)
+    new_data = data.clone()
+    new_data.x = data.x[perm]
+    return new_data
 
-print('\n===== MLP (无图结构) =====')
-model = MLP(in_dim, hidden, out_dim)
-acc = train_eval(model, data_rel, use_graph=False)
-pc = eval_per_class(model, data_rel, use_graph=False)
-results['MLP'] = (acc, pc)
-print(f'  Overall: {acc:.4f}')
-print(f'  Per-class: {pc}')
+def permute_structure(data, seed):
+    """特征不变，边随机重连（保持节点数、边数）"""
+    g = torch.Generator().manual_seed(seed)
+    n = data.x.size(0)
+    num_edges = data.edge_index.size(1) // 2
+    if num_edges == 0:
+        return data.clone()
+    src = torch.randint(0, n, (num_edges,), generator=g)
+    dst = torch.randint(0, n, (num_edges,), generator=g)
+    mask = src != dst
+    src, dst = src[mask], dst[mask]
+    edge_index = torch.stack([torch.cat([src, dst]), torch.cat([dst, src])], dim=0)
+    new_data = data.clone()
+    new_data.edge_index = edge_index
+    return new_data
 
-print('\n===== GCN + 相关性图 (二阶) =====')
-model = GCN(in_dim, hidden, out_dim)
-acc = train_eval(model, data_rel, use_graph=True)
-pc = eval_per_class(model, data_rel, use_graph=True)
-results['GCN+Corr'] = (acc, pc)
-print(f'  Overall: {acc:.4f}')
-print(f'  Per-class: {pc}')
-
-print('\n===== GCN + 累积量图 (四阶) =====')
-model = GCN(in_dim, hidden, out_dim)
-acc = train_eval(model, data_cum, use_graph=True)
-pc = eval_per_class(model, data_cum, use_graph=True)
-results['GCN+Cum'] = (acc, pc)
-print(f'  Overall: {acc:.4f}')
-print(f'  Per-class: {pc}')
+def flip_rate(model, data_list, permute_fn, n_perm=10):
+    """对每个图做 n_perm 次置换，统计预测类别改变的比例"""
+    flips, total = 0, 0
+    for data in data_list:
+        data = data.to(device)
+        orig_pred = predict_single(model, data)
+        for k in range(n_perm):
+            perm_data = permute_fn(data, seed=1000 * k + hash(data.edge_index.sum().item()) % 10000)
+            perm_data = perm_data.to(device)
+            new_pred = predict_single(model, perm_data)
+            if new_pred != orig_pred:
+                flips += 1
+            total += 1
+    return flips / total
 
 # ============================================================
-# 7. 汇总
+# 主流程
 # ============================================================
-print('\n\n================ 汇总 ================')
-print(f"{'Model':>12} {'Overall':>10} {'Class 0':>10} {'Class 1':>10} {'Class 2':>10} {'Class 3':>10}")
-for name, (acc, pc) in results.items():
-    print(f"{name:>12} {acc:>10.4f} {pc[0]:>10.4f} {pc[1]:>10.4f} {pc[2]:>10.4f} {pc[3]:>10.4f}")
+DATASETS = ['MUTAG', 'PROTEINS']
+
+for ds_name in DATASETS:
+    print(f'\n{"="*60}\n{ds_name}\n{"="*60}')
+    dataset = TUDataset(root='/tmp/TU', name=ds_name)
+    num_classes = dataset.num_classes
+    in_dim = dataset.num_node_features
+    print(f'  {len(dataset)} graphs, {num_classes} classes, feat_dim={in_dim}')
+
+    # 固定 80/20 划分，保证可复现
+    indices = list(range(len(dataset)))
+    labels = [dataset[i].y.item() for i in indices]
+    train_idx, test_idx = train_test_split(
+        indices, test_size=0.2, stratify=labels, random_state=0
+    )
+    train_set = [dataset[i] for i in train_idx]
+    test_set = [dataset[i] for i in test_idx]
+
+    train_loader = DataLoader(train_set, batch_size=32, shuffle=True)
+    test_loader = DataLoader(test_set, batch_size=32, shuffle=False)
+
+    torch.manual_seed(0)
+    model = GIN(in_dim, 64, num_classes, n_layers=3).to(device)
+    train_model(model, train_loader, epochs=100, lr=0.01)
+
+    acc = eval_accuracy(model, test_loader)
+    print(f'  Test accuracy: {acc:.4f}')
+
+    feat_flip = flip_rate(model, test_set, permute_features, n_perm=10)
+    struct_flip = flip_rate(model, test_set, permute_structure, n_perm=10)
+
+    print(f'  特征置换翻转率: {feat_flip:.4f}')
+    print(f'  结构置换翻转率: {struct_flip:.4f}')
+
+    # 汇总
+    print(f'\n  --- {ds_name} 汇总 ---')
+    print(f'  Test Acc          : {acc:.4f}')
+    print(f'  Feature Flip Rate : {feat_flip:.4f}')
+    print(f'  Structure Flip Rate: {struct_flip:.4f}')
+    if feat_flip > struct_flip + 0.1:
+        print(f'  => 模型更依赖"特征-结构对应"')
+    elif struct_flip > feat_flip + 0.1:
+        print(f'  => 模型更依赖"具体结构"')
+    else:
+        print(f'  => 两种依赖大致相当')
