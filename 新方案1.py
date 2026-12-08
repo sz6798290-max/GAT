@@ -10,7 +10,7 @@ device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 print(f'Using device: {device}')
 
 # ============================================================
-# 自定义 GCN 层（手动初始化，两种方案）
+# GCN 层：两种初始化
 # ============================================================
 class GCNLayer(nn.Module):
     def __init__(self, in_dim, out_dim, init_type='glorot', depth=1):
@@ -21,13 +21,12 @@ class GCNLayer(nn.Module):
 
     def reset_parameters(self, init_type, depth):
         fan_in, fan_out = self.weight.shape
+        base_std = np.sqrt(2.0 / (fan_in + fan_out))
         if init_type == 'glorot':
-            # 标准 Glorot: var = 2 / (fan_in + fan_out)
-            std = np.sqrt(2.0 / (fan_in + fan_out))
+            std = base_std
         elif init_type == 'fp':
-            # 自由概率论启发: 方差随深度衰减（补偿多层连乘的谱坍缩）
-            # 基于 MP 定律，L 层连乘后谱会收缩，用 1/sqrt(L) 缩放补偿
-            std = np.sqrt(2.0 / (fan_in + fan_out)) / (depth ** 0.5)
+            # 修正：放大方差补偿多层谱收缩，而不是缩小
+            std = base_std * (depth ** 0.25)
         else:
             raise ValueError(init_type)
         nn.init.normal_(self.weight, mean=0.0, std=std)
@@ -63,11 +62,9 @@ class GCN(nn.Module):
         return (x, reps) if return_layers else x
 
 # ============================================================
-# 谱熵：衡量表示矩阵的谱分布宽度
+# 谱熵
 # ============================================================
 def spectral_entropy(H):
-    """对 H (N×d) 做 SVD，用奇异值平方的归一化分布算熵。
-       熵高 = 谱宽 = 未坍缩；熵低 = 谱集中 = 坍缩。"""
     H = H - H.mean(dim=0, keepdim=True)
     try:
         s = torch.linalg.svdvals(H)
@@ -79,7 +76,7 @@ def spectral_entropy(H):
     return float(-(s2 * torch.log(s2)).sum().item())
 
 # ============================================================
-# 训练与评估
+# 训练
 # ============================================================
 def train_model(model, data, epochs=200, lr=0.01, wd=5e-4):
     opt = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=wd)
@@ -114,7 +111,7 @@ def load_dataset(name):
     return data
 
 # ============================================================
-# 跑实验：两个数据集 × 两种初始化 × 多个深度
+# 跑实验
 # ============================================================
 DATASETS = ['Cora', 'Chameleon']
 DEPTHS = [2, 4, 8, 16, 32]
@@ -126,8 +123,7 @@ all_results = {}
 for ds_name in DATASETS:
     data = load_dataset(ds_name)
     num_classes = int(data.y.max()) + 1
-    print(f'\n{"="*60}\n{ds_name}: {data.num_nodes} nodes, '
-          f'{data.num_edges} edges, {num_classes} classes\n{"="*60}')
+    print(f'\n{"="*60}\n{ds_name}\n{"="*60}')
 
     for init_type in INITS:
         for depth in DEPTHS:
@@ -142,7 +138,6 @@ for ds_name in DATASETS:
                     _, reps = model(data.x, data.edge_index, return_layers=True)
                 ents = [spectral_entropy(r) for r in reps]
                 entropies.append(ents)
-            # 对种子取平均
             min_len = min(len(e) for e in entropies)
             ent_mean = np.mean([e[:min_len] for e in entropies], axis=0)
             acc_mean = np.mean(test_accs)
@@ -157,15 +152,13 @@ for ds_name in DATASETS:
                   f'final entropy={ent_mean[-1]:.4f}')
 
 # ============================================================
-# 画图：每个数据集一张图，横轴层数，纵轴谱熵
+# 画图
 # ============================================================
 fig, axes = plt.subplots(1, len(DATASETS), figsize=(14, 5))
-
 for ax_idx, ds_name in enumerate(DATASETS):
     ax = axes[ax_idx]
     colors = {'glorot': 'tab:blue', 'fp': 'tab:orange'}
     for init_type in INITS:
-        # 选几个代表性深度画曲线
         for depth, ls in zip([4, 8, 16], ['-', '--', ':']):
             key = (ds_name, init_type, depth)
             if key not in all_results:
@@ -179,15 +172,10 @@ for ax_idx, ds_name in enumerate(DATASETS):
     ax.set_title(f'{ds_name}: Spectral Entropy per Layer')
     ax.legend(fontsize=8, ncol=2)
     ax.grid(alpha=0.3)
-
 plt.tight_layout()
-plt.savefig('/tmp/fp_init_spectral_entropy.png', dpi=150)
+plt.savefig('/tmp/fp_init_v2.png', dpi=150)
 plt.show()
-print('\n图已保存到 /tmp/fp_init_spectral_entropy.png')
 
-# ============================================================
-# 汇总表：每个深度的 final entropy 和 test acc
-# ============================================================
 print('\n\n================ 汇总 ================')
 print(f"{'Dataset':>10} {'Init':>8} {'Depth':>6} {'TestAcc':>10} {'FinalEnt':>10}")
 for ds_name in DATASETS:
