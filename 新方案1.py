@@ -1,191 +1,197 @@
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
 import numpy as np
-import matplotlib.pyplot as plt
-from torch_geometric.datasets import Planetoid, WikipediaNetwork
-from torch_geometric.utils import to_undirected, remove_self_loops, degree
+import torch
+import torch.nn.functional as F
+from torch_geometric.data import Data, DataLoader
+from torch_geometric.nn import GCNConv, global_mean_pool
 
-device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-print(f'Using device: {device}')
+torch.manual_seed(0)
+np.random.seed(0)
 
 # ============================================================
-# 标准 GCN
+# 1. 合成数据生成
 # ============================================================
-class StandardGCNLayer(nn.Module):
-    def __init__(self, in_dim, out_dim):
+def gen_data(n_per_class=100, N=10, d=100):
+    """每个样本是一个 N 节点、d 维特征的图。
+    类别由随机选中的一对节点的关系类型决定：
+      0: 线性 (s, s)
+      1: 二次 (s, s^2)      -- 二阶协方差为 0，四阶不为 0
+      2: 绝对值 (s, |s|)    -- 二阶协方差为 0，四阶不为 0
+      3: 纯噪声 (无关系)
+    其余 8 个节点均为纯高斯噪声。"""
+    X_list, y_list = [], []
+    for c in range(4):
+        for _ in range(n_per_class):
+            X = np.random.randn(N, d) * 0.5
+            pair = np.random.choice(N, 2, replace=False)
+            s = np.random.uniform(-1, 1, d)
+            if c == 0:
+                X[pair[0]] = s + 0.1 * np.random.randn(d)
+                X[pair[1]] = s + 0.1 * np.random.randn(d)
+            elif c == 1:
+                X[pair[0]] = s + 0.1 * np.random.randn(d)
+                X[pair[1]] = s ** 2 + 0.1 * np.random.randn(d)
+            elif c == 2:
+                X[pair[0]] = s + 0.1 * np.random.randn(d)
+                X[pair[1]] = np.abs(s) + 0.1 * np.random.randn(d)
+            X_list.append(X)
+            y_list.append(c)
+    return X_list, y_list
+
+# ============================================================
+# 2. 两种亲和矩阵与建图
+# ============================================================
+def corr_affinity(X):
+    """二阶：皮尔逊相关系数绝对值"""
+    Xc = X - X.mean(axis=1, keepdims=True)
+    cov = Xc @ Xc.T / X.shape[1]
+    std = np.sqrt(np.diag(cov)) + 1e-8
+    return np.abs(cov / np.outer(std, std))
+
+def cumulant_affinity(X):
+    """四阶交叉累积量 κ(i,i,j,j) 的绝对值：
+       E[x_i^2 x_j^2] - E[x_i^2]E[x_j^2] - 2E[x_i x_j]^2"""
+    Xc = X - X.mean(axis=1, keepdims=True)
+    d = Xc.shape[1]
+    cov = Xc @ Xc.T / d
+    X2 = Xc ** 2
+    m22 = X2 @ X2.T / d
+    diag = np.diag(cov)
+    kappa = m22 - np.outer(diag, diag) - 2 * cov ** 2
+    return np.abs(kappa)
+
+def build_edge_index(A, k=3):
+    """每个节点保留亲和度最强的 k 个邻居"""
+    N = A.shape[0]
+    A = A.copy()
+    np.fill_diagonal(A, 0)
+    edges = []
+    for i in range(N):
+        idx = np.argsort(A[i])[-k:]
+        for j in idx:
+            if A[i, j] > 1e-6:
+                edges.append((i, int(j)))
+    if not edges:
+        return torch.zeros((2, 0), dtype=torch.long)
+    return torch.tensor(edges, dtype=torch.long).t().contiguous()
+
+# ============================================================
+# 3. 构建两个数据集（相同特征，不同图）
+# ============================================================
+X_list, y_list = gen_data(n_per_class=100)
+data_rel, data_cum = [], []
+for X, y in zip(X_list, y_list):
+    X_t = torch.tensor(X, dtype=torch.float)
+    y_t = torch.tensor([y], dtype=torch.long)
+    data_rel.append(Data(x=X_t, edge_index=build_edge_index(corr_affinity(X), k=3), y=y_t))
+    data_cum.append(Data(x=X_t, edge_index=build_edge_index(cumulant_affinity(X), k=3), y=y_t))
+
+n = len(data_rel)
+n_train = int(0.8 * n)
+train_idx = list(range(n_train))
+test_idx = list(range(n_train, n))
+
+# ============================================================
+# 4. 模型
+# ============================================================
+class GCN(torch.nn.Module):
+    def __init__(self, in_dim, hidden, out_dim):
         super().__init__()
-        self.lin = nn.Linear(in_dim, out_dim, bias=False)
-    def forward(self, x, edge_index):
-        row, col = edge_index
-        h = self.lin(x)
-        deg = degree(row, x.size(0), dtype=x.dtype).clamp(min=1)
-        norm = deg.pow(-0.5)
-        msg = h[col] * norm[row].unsqueeze(-1) * norm[col].unsqueeze(-1)
-        out = torch.zeros_like(h)
-        out.index_add_(0, row, msg)
-        return out
+        self.conv1 = GCNConv(in_dim, hidden)
+        self.conv2 = GCNConv(hidden, out_dim)
+    def forward(self, x, edge_index, batch):
+        x = F.relu(self.conv1(x, edge_index))
+        x = F.dropout(x, p=0.5, training=self.training)
+        x = self.conv2(x, edge_index)
+        return global_mean_pool(x, batch)
 
-class StandardGCN(nn.Module):
-    def __init__(self, in_dim, hidden, out_dim, n_layers):
+class MLP(torch.nn.Module):
+    def __init__(self, in_dim, hidden, out_dim):
         super().__init__()
-        dims = [in_dim] + [hidden] * (n_layers - 1) + [out_dim]
-        self.layers = nn.ModuleList([StandardGCNLayer(dims[i], dims[i+1]) for i in range(n_layers)])
-    def forward(self, x, edge_index):
-        for i, layer in enumerate(self.layers):
-            x = layer(x, edge_index)
-            if i < len(self.layers) - 1:
-                x = F.relu(x); x = F.dropout(x, p=0.5, training=self.training)
-        return x
+        self.fc1 = torch.nn.Linear(in_dim, hidden)
+        self.fc2 = torch.nn.Linear(hidden, out_dim)
+    def forward(self, x, batch):
+        x = F.relu(self.fc1(x))
+        x = F.dropout(x, p=0.5, training=self.training)
+        x = self.fc2(x)
+        return global_mean_pool(x, batch)
 
 # ============================================================
-# 正交传播 GCN (Ortho-GCN)
+# 5. 训练与评估
 # ============================================================
-class OrthoPropagation(nn.Module):
-    """用 Cayley 变换 + Neumann 级数实现的正交传播"""
-    def __init__(self, dim, K=3):
-        super().__init__()
-        self.W = nn.Linear(dim, dim, bias=False)
-        self.K = K
-    def forward(self, x):
-        # 构造斜对称矩阵的作用：Sx = Wx - W^T x
-        # 注意：这里为了效率，直接用 W(x) - W^T(x)
-        # 但 W 是一个线性层，W^T 相当于转置权重。
-        # 在 PyTorch 中，我们可以直接算两次。
-        # 简化起见，直接算 Sx 和 S^2x ... 
-        # 我们让 S 作用于 x，但为了保持 O(N * d^2)，通常 S 作用于特征。
-        # 这里我们使用一个简化且极度稳定的版本：
-        # P(x) ≈ x - 2Sx + 2S^2x - 2S^3x
-        # 其中 S 由 W 定义。
-        Wx = self.W(x)
-        # 为了得到 Sx = Wx - W^T x，我们需要 W 的转置作用于 x。
-        # 因为 W 是方阵，我们可以用 weight 的转置。
-        Wt_x = F.linear(x, self.W.weight.t())
-        Sx = Wx - Wt_x
-        
-        out = x.clone()
-        term = Sx
-        sign = -2.0
-        for k in range(1, self.K + 1):
-            out = out + sign * term
-            # 下一项 term = S(term)
-            W_term = self.W(term)
-            Wt_term = F.linear(term, self.W.weight.t())
-            term = W_term - Wt_term
-            sign = -sign
-        return out
-
-class OrthoGCNLayer(nn.Module):
-    def __init__(self, in_dim, out_dim, K=3):
-        super().__init__()
-        self.lin = nn.Linear(in_dim, out_dim, bias=False)
-        self.prop = OrthoPropagation(out_dim, K=K)
-    def forward(self, x, edge_index):
-        h = self.lin(x)
-        h = self.prop(h)
-        return h
-
-class OrthoGCN(nn.Module):
-    def __init__(self, in_dim, hidden, out_dim, n_layers):
-        super().__init__()
-        dims = [in_dim] + [hidden] * (n_layers - 1) + [out_dim]
-        self.layers = nn.ModuleList([OrthoGCNLayer(dims[i], dims[i+1]) for i in range(n_layers)])
-    def forward(self, x, edge_index):
-        for i, layer in enumerate(self.layers):
-            x = layer(x, edge_index)
-            if i < len(self.layers) - 1:
-                x = F.relu(x); x = F.dropout(x, p=0.5, training=self.training)
-        return x
-
-# ============================================================
-# 训练/评估
-# ============================================================
-def train_and_eval(model, data, epochs=300, lr=0.01, wd=5e-4):
-    opt = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=wd)
-    tm, vm, te = data.train_mask, data.val_mask, data.test_mask
-    best_val, best_test = 0.0, 0.0
-    for _ in range(epochs):
-        model.train(); opt.zero_grad()
-        out = model(data.x, data.edge_index)
-        loss = F.cross_entropy(out[tm], data.y[tm])
-        loss.backward(); opt.step()
+def train_eval(model, data_list, train_idx, test_idx, use_graph=True, epochs=80, lr=0.01):
+    opt = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=5e-4)
+    train_loader = DataLoader([data_list[i] for i in train_idx], batch_size=32, shuffle=True)
+    test_loader = DataLoader([data_list[i] for i in test_idx], batch_size=32, shuffle=False)
+    best_acc = 0
+    for epoch in range(epochs):
+        model.train()
+        for batch in train_loader:
+            opt.zero_grad()
+            out = model(batch.x, batch.edge_index, batch.batch) if use_graph else model(batch.x, batch.batch)
+            loss = F.cross_entropy(out, batch.y.squeeze(-1))
+            loss.backward()
+            opt.step()
         model.eval()
+        correct, total = 0, 0
         with torch.no_grad():
-            out = model(data.x, data.edge_index)
-            val_acc = (out[vm].argmax(1) == data.y[vm]).float().mean().item()
-            if val_acc > best_val:
-                best_val = val_acc
-                best_test = (out[te].argmax(1) == data.y[te]).float().mean().item()
-    return best_test
+            for batch in test_loader:
+                out = model(batch.x, batch.edge_index, batch.batch) if use_graph else model(batch.x, batch.batch)
+                pred = out.argmax(1)
+                correct += (pred == batch.y.squeeze(-1)).sum().item()
+                total += batch.y.size(0)
+        best_acc = max(best_acc, correct / total)
+    return best_acc
 
-def load_dataset(name):
-    if name == 'Cora':
-        data = Planetoid(root='/tmp/Cora', name='Cora')[0]
-    elif name == 'Chameleon':
-        data = WikipediaNetwork(root='/tmp/Wiki', name='chameleon')[0]
-    data = data.to(device)
-    data.edge_index = to_undirected(data.edge_index)
-    data.edge_index, _ = remove_self_loops(data.edge_index)
-    if data.x.is_sparse: data.x = data.x.to_dense()
-    data.x = torch.nan_to_num(data.x).float()
-    data.y = data.y.long()
-    if data.train_mask.dim() > 1:
-        data.train_mask = data.train_mask[:, 0]
-        data.val_mask = data.val_mask[:, 0]
-        data.test_mask = data.test_mask[:, 0]
-    return data
+def eval_per_class(model, data_list, test_idx, use_graph=True):
+    loader = DataLoader([data_list[i] for i in test_idx], batch_size=32, shuffle=False)
+    model.eval()
+    correct = {c: 0 for c in range(4)}
+    total = {c: 0 for c in range(4)}
+    with torch.no_grad():
+        for batch in loader:
+            out = model(batch.x, batch.edge_index, batch.batch) if use_graph else model(batch.x, batch.batch)
+            pred = out.argmax(1)
+            y = batch.y.squeeze(-1)
+            for c in range(4):
+                m = (y == c)
+                correct[c] += (pred[m] == y[m]).sum().item()
+                total[c] += m.sum().item()
+    return {c: correct[c] / max(total[c], 1) for c in range(4)}
 
 # ============================================================
-# 跑实验
+# 6. 运行三个模型
 # ============================================================
-DATASETS = ['Cora', 'Chameleon']
-DEPTHS = [2, 4]
-SEEDS = [0, 1, 2]
+in_dim, hidden, out_dim = 100, 64, 4
 results = {}
 
-for ds_name in DATASETS:
-    data = load_dataset(ds_name)
-    num_classes = int(data.y.max()) + 1
-    print(f'\n{"="*60}\n{ds_name}: {data.num_nodes} nodes, {num_classes} classes\n{"="*60}')
-    for depth in DEPTHS:
-        for model_name, model_cls in [('Standard', StandardGCN), ('Ortho', OrthoGCN)]:
-            accs = []
-            for seed in SEEDS:
-                torch.manual_seed(seed); np.random.seed(seed)
-                model = model_cls(data.x.shape[1], 64, num_classes, depth).to(device)
-                lr = 0.01 if depth <= 2 else 0.005
-                acc = train_and_eval(model, data, epochs=300, lr=lr)
-                accs.append(acc)
-            mean_acc, std_acc = np.mean(accs), np.std(accs)
-            results[(ds_name, depth, model_name)] = (mean_acc, std_acc)
-            print(f'  depth={depth} {model_name:>9}: {mean_acc:.4f} ± {std_acc:.4f}')
+print('\n===== MLP (无图结构) =====')
+model = MLP(in_dim, hidden, out_dim)
+acc = train_eval(model, data_rel, train_idx, test_idx, use_graph=False)
+per_class = eval_per_class(model, data_rel, test_idx, use_graph=False)
+results['MLP'] = (acc, per_class)
+print(f'  Overall: {acc:.4f}')
+print(f'  Per-class: {per_class}')
 
-# 汇总
-print('\n\n================ 汇总（Test Acc） ================')
-print(f"{'Dataset':>10} {'Depth':>6} {'Standard':>18} {'Ortho':>18} {'Δ':>10}")
-for ds_name in DATASETS:
-    for depth in DEPTHS:
-        s, s_std = results[(ds_name, depth, 'Standard')]
-        o, o_std = results[(ds_name, depth, 'Ortho')]
-        print(f"{ds_name:>10} {depth:>6} {s:>9.4f} ± {s_std:.4f} {o:>9.4f} ± {o_std:.4f} {o-s:>+10.4f}")
+print('\n===== GCN + 相关性图 (二阶) =====')
+model = GCN(in_dim, hidden, out_dim)
+acc = train_eval(model, data_rel, train_idx, test_idx, use_graph=True)
+per_class = eval_per_class(model, data_rel, test_idx, use_graph=True)
+results['GCN+Corr'] = (acc, per_class)
+print(f'  Overall: {acc:.4f}')
+print(f'  Per-class: {per_class}')
 
-# 柱状图
-fig, axes = plt.subplots(1, len(DATASETS), figsize=(12, 4))
-for ax_idx, ds_name in enumerate(DATASETS):
-    ax = axes[ax_idx]
-    x = np.arange(len(DEPTHS)); w = 0.35
-    s_means = [results[(ds_name, d, 'Standard')][0] for d in DEPTHS]
-    o_means = [results[(ds_name, d, 'Ortho')][0] for d in DEPTHS]
-    s_stds = [results[(ds_name, d, 'Standard')][1] for d in DEPTHS]
-    o_stds = [results[(ds_name, d, 'Ortho')][1] for d in DEPTHS]
-    ax.bar(x - w/2, s_means, w, yerr=s_stds, capsize=3, label='Standard GCN')
-    ax.bar(x + w/2, o_means, w, yerr=o_stds, capsize=3, label='Ortho-GCN')
-    ax.set_xticks(x); ax.set_xticklabels([f'{d}L' for d in DEPTHS])
-    ax.set_title(ds_name); ax.set_ylabel('Test Acc'); ax.legend(); ax.grid(alpha=0.3)
-    for i in range(len(DEPTHS)):
-        ax.text(i - w/2, s_means[i] + s_stds[i] + 0.01, f'{s_means[i]:.3f}', ha='center', fontsize=8)
-        ax.text(i + w/2, o_means[i] + o_stds[i] + 0.01, f'{o_means[i]:.3f}', ha='center', fontsize=8)
-plt.tight_layout()
-plt.savefig('/tmp/ortho_vs_standard.png', dpi=150)
-plt.show()
-print('\n图已保存到 /tmp/ortho_vs_standard.png')
+print('\n===== GCN + 累积量图 (四阶, CUNE) =====')
+model = GCN(in_dim, hidden, out_dim)
+acc = train_eval(model, data_cum, train_idx, test_idx, use_graph=True)
+per_class = eval_per_class(model, data_cum, test_idx, use_graph=True)
+results['GCN+Cum'] = (acc, per_class)
+print(f'  Overall: {acc:.4f}')
+print(f'  Per-class: {per_class}')
+
+# ============================================================
+# 7. 汇总
+# ============================================================
+print('\n\n================ 汇总 ================')
+print(f"{'Model':>12} {'Overall':>10} {'Class 0':>10} {'Class 1':>10} {'Class 2':>10} {'Class 3':>10}")
+for name, (acc, pc) in results.items():
+    print(f"{name:>12} {acc:>10.4f} {pc[0]:>10.4f} {pc[1]:>10.4f} {pc[2]:>10.4f} {pc[3]:>10.4f}")
