@@ -9,26 +9,29 @@ torch.manual_seed(0)
 np.random.seed(0)
 
 # ============================================================
-# 1. 数据生成：6节点，4个信号节点共享一种关系类型
+# 1. 数据生成：6节点全部有信号，边缘分布相同，类别由联合依赖决定
 # ============================================================
 def gen_data(n_per_class=200, N=6, d=20):
+    """每个样本的6个节点特征都从 N(0,1) 采样。
+    选一对节点 (i,j)，根据类别设置 x_j 对 x_i 的依赖：
+      Class 0: 独立（无依赖）
+      Class 1: x_j = x_i^2 - 1（二次，二阶相关为0，四阶非零）
+      Class 2: x_j = |x_i| - 0.8（绝对值，二阶相关为0，四阶非零）
+      Class 3: x_j = -x_i（线性负相关，二阶相关非零）
+    其余节点保持独立。"""
     X_list, y_list = [], []
     for c in range(4):
         for _ in range(n_per_class):
-            X = np.random.randn(N, d) * 0.3
-            # 4个信号节点，2个噪声节点
-            signal_idx = np.random.choice(N, 4, replace=False)
-            s = np.random.uniform(-1, 1, d)
-            if c == 0:   # 线性
-                for i in signal_idx:
-                    X[i] = s + 0.1 * np.random.randn(d)
-            elif c == 1: # 二次
-                for i in signal_idx:
-                    X[i] = s ** 2 + 0.1 * np.random.randn(d)
-            elif c == 2: # 绝对值
-                for i in signal_idx:
-                    X[i] = np.abs(s) + 0.1 * np.random.randn(d)
-            # c == 3: 全部独立噪声，不覆盖
+            X = np.random.randn(N, d)
+            if c > 0:
+                pair = np.random.choice(N, 2, replace=False)
+                i, j = pair[0], pair[1]
+                if c == 1:
+                    X[j] = X[i] ** 2 - 1.0 + 0.1 * np.random.randn(d)
+                elif c == 2:
+                    X[j] = np.abs(X[i]) - 0.8 + 0.1 * np.random.randn(d)
+                elif c == 3:
+                    X[j] = -X[i] + 0.1 * np.random.randn(d)
             X_list.append(X)
             y_list.append(c)
     return X_list, y_list
