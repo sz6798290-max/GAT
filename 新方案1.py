@@ -1,64 +1,91 @@
 import numpy as np
 import torch
 import torch.nn.functional as F
-import networkx as nx
-import community as community_louvain
+import scipy.sparse as sp
+from scipy.sparse.linalg import eigsh
 from torch_geometric.datasets import Planetoid, WikipediaNetwork
 from torch_geometric.utils import to_undirected, remove_self_loops
 from torch_geometric.nn import GCNConv
 
 device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+print(f'Using device: {device}')
 
+# ============================================================
+# 1. 计算归一化拉普拉斯矩阵的谱位置编码
+# ============================================================
+def spectral_positional_encoding(edge_index, num_nodes, k=8):
+    """返回前 k 个非平凡特征向量，按行 L2 归一化"""
+    row, col = edge_index.cpu().numpy()
+    A = sp.coo_matrix((np.ones(len(row)), (row, col)), shape=(num_nodes, num_nodes))
+    A = A + A.T
+    A = (A > 0).astype(np.float64) + sp.eye(num_nodes)
+    deg = np.array(A.sum(1)).flatten()
+    D_inv_sqrt = sp.diags(1.0 / np.sqrt(deg))
+    L_sym = sp.eye(num_nodes) - D_inv_sqrt @ A @ D_inv_sqrt
+
+    # 求最小的 k+1 个特征值（跳过第一个平凡特征值 0）
+    vals, vecs = eigsh(L_sym, k=k+1, which='SM', maxiter=5000)
+    # 按特征值升序排列，跳过第一个
+    idx = np.argsort(vals)[1:k+1]
+    pos_enc = vecs[:, idx]  # (N, k)
+
+    # 行归一化，避免数值尺度问题
+    norms = np.linalg.norm(pos_enc, axis=1, keepdims=True)
+    norms[norms < 1e-8] = 1.0
+    pos_enc = pos_enc / norms
+    return torch.tensor(pos_enc, dtype=torch.float, device=device)
+
+# ============================================================
+# 2. GCN 模型（可选择是否拼接谱编码）
+# ============================================================
 class GCN(torch.nn.Module):
-    def __init__(self, in_dim, hidden, out_dim, n_layers=4):
+    def __init__(self, in_dim, hidden, out_dim, n_layers=2):
         super().__init__()
         self.convs = torch.nn.ModuleList()
         self.convs.append(GCNConv(in_dim, hidden))
         for _ in range(n_layers - 2):
             self.convs.append(GCNConv(hidden, hidden))
         self.convs.append(GCNConv(hidden, out_dim))
-    def forward(self, x, edge_index, return_layers=False):
-        reps = [x.detach().cpu()]
+    def forward(self, x, edge_index):
         for i, conv in enumerate(self.convs):
             x = conv(x, edge_index)
             if i < len(self.convs) - 1:
                 x = F.relu(x)
-            reps.append(x.detach().cpu())
-        return (x, reps) if return_layers else x
+                x = F.dropout(x, p=0.5, training=self.training)
+        return x
 
-def get_communities(edge_index, num_nodes):
-    G = nx.Graph()
-    G.add_nodes_from(range(num_nodes))
-    G.add_edges_from(edge_index.cpu().numpy().T.tolist())
-    partition = community_louvain.best_partition(G, random_state=0)
-    return np.array([partition[i] for i in range(num_nodes)])
+# ============================================================
+# 3. 训练与评估
+# ============================================================
+def train_eval(model, data, seed=0, epochs=200, lr=0.01, wd=5e-4):
+    torch.manual_seed(seed); np.random.seed(seed)
+    model = model.to(device)
+    opt = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=wd)
+    tm, vm, te = data.train_mask, data.val_mask, data.test_mask
+    best_val, best_test = 0, 0
+    for _ in range(epochs):
+        model.train(); opt.zero_grad()
+        out = model(data.x, data.edge_index)
+        loss = F.cross_entropy(out[tm], data.y[tm])
+        loss.backward(); opt.step()
+        model.eval()
+        with torch.no_grad():
+            out = model(data.x, data.edge_index)
+            val = (out[vm].argmax(1) == data.y[vm]).float().mean().item()
+            if val > best_val:
+                best_val = val
+                best_test = (out[te].argmax(1) == data.y[te]).float().mean().item()
+    return best_test
 
-def norm_intra(H, communities):
-    """返回每个社区的归一化社区内距离：该社区内节点对平均距离 / 全局节点对平均距离"""
-    H = H - H.mean(dim=0, keepdim=True)
-    n = H.shape[0]
-    np.random.seed(0)
-    samples = [(np.random.randint(n), np.random.randint(n)) for _ in range(5000)]
-    all_d = [torch.norm(H[i] - H[j]).item() for i, j in samples if i != j]
-    global_d = np.mean(all_d) + 1e-8
-
-    result = {}
-    for c in np.unique(communities):
-        idx = np.where(communities == c)[0]
-        if len(idx) < 3:
-            continue
-        intra = []
-        for _ in range(min(200, len(idx) * len(idx))):
-            i, j = np.random.choice(idx, 2, replace=False)
-            intra.append(torch.norm(H[i] - H[j]).item())
-        result[c] = np.mean(intra) / global_d if len(intra) > 0 else float('nan')
-    return result
-
+# ============================================================
+# 4. 数据加载与实验
+# ============================================================
 def load_dataset(name):
     if name == 'Cora':
         data = Planetoid(root='/tmp/Cora', name='Cora')[0]
-    else:
+    elif name == 'Chameleon':
         data = WikipediaNetwork(root='/tmp/Wiki', name='chameleon')[0]
+    data = data.to(device)
     data.edge_index = to_undirected(data.edge_index)
     data.edge_index, _ = remove_self_loops(data.edge_index)
     if data.x.is_sparse: data.x = data.x.to_dense()
@@ -68,56 +95,35 @@ def load_dataset(name):
         data.train_mask = data.train_mask[:, 0]
         data.val_mask = data.val_mask[:, 0]
         data.test_mask = data.test_mask[:, 0]
-    return data.to(device)
+    return data
+
+SEEDS = [0, 1, 2]
+K = 8  # 谱编码维度，可调
 
 for ds_name in ['Cora', 'Chameleon']:
     print(f'\n{"="*70}\n{ds_name}\n{"="*70}')
     data = load_dataset(ds_name)
     num_classes = int(data.y.max()) + 1
-    communities = get_communities(data.edge_index, data.num_nodes)
+    print(f'  nodes={data.num_nodes}, edges={data.num_edges}, classes={num_classes}')
 
-    torch.manual_seed(0); np.random.seed(0)
-    model = GCN(data.x.shape[1], 64, num_classes, 4).to(device)
-    opt = torch.optim.Adam(model.parameters(), lr=0.01, weight_decay=5e-4)
-    for _ in range(200):
-        model.train(); opt.zero_grad()
-        out = model(data.x, data.edge_index)
-        F.cross_entropy(out[data.train_mask], data.y[data.train_mask]).backward()
-        opt.step()
+    # 计算谱编码
+    print('  计算谱位置编码...')
+    pos_enc = spectral_positional_encoding(data.edge_index, data.num_nodes, k=K)
+    print(f'  pos_enc shape: {pos_enc.shape}')
 
-    model.eval()
-    with torch.no_grad():
-        out, reps = model(data.x, data.edge_index, return_layers=True)
+    # 方法1: 标准 GCN
+    accs_base = []
+    for s in SEEDS:
+        m = GCN(data.x.shape[1], 64, num_classes, 2)
+        accs_base.append(train_eval(m, data, seed=s))
+    print(f'  GCN (baseline): {np.mean(accs_base):.4f} ± {np.std(accs_base):.4f}')
 
-    # 每层的 Norm.Intra
-    ni_by_layer = [norm_intra(reps[l], communities) for l in range(len(reps))]
-
-    # 每个社区的坍缩幅度：第0层 Norm.Intra - 第4层 Norm.Intra
-    common_comm = set(ni_by_layer[0].keys())
-    for ni in ni_by_layer[1:]:
-        common_comm &= set(ni.keys())
-    common_comm = sorted(common_comm)
-
-    # 每个社区的测试准确率
-    test_mask = data.test_mask.cpu().numpy()
-    pred = out.argmax(1).cpu().numpy()
-    y_np = data.y.cpu().numpy()
-
-    print(f'  {"Community":>10} {"Size":>6} {"NormIntra_L0":>14} {"NormIntra_L4":>14} {"Drop":>8} {"Acc":>8}')
-    print('  ' + '-' * 70)
-    drops, accs = [], []
-    for c in common_comm:
-        idx = np.where(communities == c)[0]
-        test_idx = idx[test_mask[idx]]
-        if len(test_idx) < 3:
-            continue
-        acc = np.mean(pred[test_idx] == y_np[test_idx])
-        drop = ni_by_layer[0][c] - ni_by_layer[-1][c]
-        drops.append(drop)
-        accs.append(acc)
-        print(f'  {c:>10} {len(idx):>6} {ni_by_layer[0][c]:>14.4f} '
-              f'{ni_by_layer[-1][c]:>14.4f} {drop:>8.4f} {acc:>8.4f}')
-
-    corr = np.corrcoef(drops, accs)[0, 1]
-    print(f'\n  社区坍缩幅度 vs 社区准确率 相关系数: {corr:.4f}')
-    print(f'  (如果显著为负，说明坍缩越严重的社区，准确率越低)')
+    # 方法2: GCN + 谱编码拼接
+    data_aug = data.clone()
+    data_aug.x = torch.cat([data.x, pos_enc], dim=1)  # 拼接
+    accs_aug = []
+    for s in SEEDS:
+        m = GCN(data_aug.x.shape[1], 64, num_classes, 2)
+        accs_aug.append(train_eval(m, data_aug, seed=s))
+    print(f'  GCN + Spectral PE: {np.mean(accs_aug):.4f} ± {np.std(accs_aug):.4f}')
+    print(f'  Δ: {np.mean(accs_aug) - np.mean(accs_base):+.4f}')
