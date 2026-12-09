@@ -1,39 +1,20 @@
 import numpy as np
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
 import networkx as nx
 import matplotlib.pyplot as plt
+import community as community_louvain  # python-louvain
 from torch_geometric.datasets import Planetoid, WikipediaNetwork
 from torch_geometric.utils import to_undirected, remove_self_loops
 from torch_geometric.nn import GCNConv
 
+# 如果没有 community 包：!pip install python-louvain
 device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-print(f'Using device: {device}')
 
-# ============================================================
-# 有效秩
-# ============================================================
-def effective_rank(H):
-    H = H - H.mean(dim=0, keepdim=True)
-    try:
-        s = torch.linalg.svdvals(H)
-    except Exception:
-        return float('nan')
-    s = s[s > 1e-10]
-    if len(s) == 0:
-        return 0.0
-    p = s / s.sum()
-    entropy = -(p * torch.log(p)).sum()
-    return float(torch.exp(entropy).item())
-
-# ============================================================
-# GCN
-# ============================================================
-class GCN(nn.Module):
+class GCN(torch.nn.Module):
     def __init__(self, in_dim, hidden, out_dim, n_layers=4):
         super().__init__()
-        self.convs = nn.ModuleList()
+        self.convs = torch.nn.ModuleList()
         self.convs.append(GCNConv(in_dim, hidden))
         for _ in range(n_layers - 2):
             self.convs.append(GCNConv(hidden, hidden))
@@ -44,125 +25,63 @@ class GCN(nn.Module):
             x = conv(x, edge_index)
             if i < len(self.convs) - 1:
                 x = F.relu(x)
-                x = F.dropout(x, p=0.5, training=self.training)
             reps.append(x.detach().cpu())
         return (x, reps) if return_layers else x
 
-# ============================================================
-# 加载数据
-# ============================================================
-def load_dataset(name):
-    if name == 'Cora':
+def get_communities(edge_index, num_nodes):
+    G = nx.Graph()
+    G.add_nodes_from(range(num_nodes))
+    G.add_edges_from(edge_index.cpu().numpy().T.tolist())
+    partition = community_louvain.best_partition(G, random_state=0)
+    return np.array([partition[i] for i in range(num_nodes)])
+
+def intra_inter_distances(H, communities):
+    """返回 (社区内平均距离, 社区间平均距离)"""
+    H = H - H.mean(dim=0, keepdim=True)
+    intra, inter = [], []
+    n = H.shape[0]
+    # 采样以加速（全量对 O(N^2) 对大图太慢）
+    np.random.seed(0)
+    samples = [(np.random.randint(n), np.random.randint(n)) for _ in range(min(5000, n*n))]
+    for i, j in samples:
+        if i == j: continue
+        d = torch.norm(H[i] - H[j]).item()
+        if communities[i] == communities[j]:
+            intra.append(d)
+        else:
+            inter.append(d)
+    return np.mean(intra), np.mean(inter)
+
+for ds_name in ['Cora', 'Chameleon']:
+    if ds_name == 'Cora':
         data = Planetoid(root='/tmp/Cora', name='Cora')[0]
-    elif name == 'Chameleon':
+    else:
         data = WikipediaNetwork(root='/tmp/Wiki', name='chameleon')[0]
-    data = data.to(device)
     data.edge_index = to_undirected(data.edge_index)
     data.edge_index, _ = remove_self_loops(data.edge_index)
     if data.x.is_sparse: data.x = data.x.to_dense()
     data.x = torch.nan_to_num(data.x).float()
-    data.y = data.y.long()
-    if data.train_mask.dim() > 1:
-        data.train_mask = data.train_mask[:, 0]
-        data.val_mask = data.val_mask[:, 0]
-        data.test_mask = data.test_mask[:, 0]
-    return data
+    data = data.to(device)
 
-# ============================================================
-# k-hop 邻域（修复版：直接用边列表建图）
-# ============================================================
-def get_khop_neighbors(edge_index, num_nodes, k=2):
-    G = nx.Graph()
-    G.add_nodes_from(range(num_nodes))
-    row, col = edge_index.cpu().numpy()
-    G.add_edges_from(zip(row.tolist(), col.tolist()))
-    neighbors = {}
-    for v in range(num_nodes):
-        nbrs = set(nx.single_source_shortest_path_length(G, v, cutoff=k).keys())
-        neighbors[v] = sorted(nbrs)
-    return neighbors
+    communities = get_communities(data.edge_index, data.num_nodes)
+    n_comm = len(np.unique(communities))
+    print(f'\n{ds_name}: {n_comm} 个社区 (Louvain)')
 
-# ============================================================
-# 实验
-# ============================================================
-N_LAYERS = 4
-K_HOP = 2
-
-for ds_name in ['Cora', 'Chameleon']:
-    print(f'\n{"="*70}\n{ds_name}\n{"="*70}')
-    data = load_dataset(ds_name)
-    num_classes = int(data.y.max()) + 1
-    print(f'  nodes={data.num_nodes}, edges={data.num_edges}, classes={num_classes}')
-
-    torch.manual_seed(0); np.random.seed(0)
-    model = GCN(data.x.shape[1], 64, num_classes, N_LAYERS).to(device)
+    torch.manual_seed(0)
+    model = GCN(data.x.shape[1], 64, int(data.y.max())+1, 4).to(device)
     opt = torch.optim.Adam(model.parameters(), lr=0.01, weight_decay=5e-4)
     for _ in range(200):
         model.train(); opt.zero_grad()
         out = model(data.x, data.edge_index)
-        loss = F.cross_entropy(out[data.train_mask], data.y[data.train_mask])
-        loss.backward(); opt.step()
+        F.cross_entropy(out[data.train_mask], data.y[data.train_mask]).backward()
+        opt.step()
+
     model.eval()
     with torch.no_grad():
         _, reps = model(data.x, data.edge_index, return_layers=True)
 
-    print(f'  计算 {K_HOP}-hop 邻域...')
-    khop = get_khop_neighbors(data.edge_index, data.num_nodes, k=K_HOP)
-    avg_nbr = np.mean([len(v) for v in khop.values()])
-    print(f'  平均邻域大小: {avg_nbr:.1f}')
-
-    print(f'\n  全局有效秩 vs. 局部有效秩（{K_HOP}-hop邻域）')
-    print(f'  {"Layer":>6} {"GlobalER":>10} {"Local mean":>12} {"Local std":>10} {"Local 5%":>10} {"Local 95%":>10}')
-    print('  ' + '-' * 65)
-
-    layer_stats = []
-    for layer_idx in range(len(reps)):
-        H = reps[layer_idx]
-        global_er = effective_rank(H)
-        local_ers = []
-        for v in range(data.num_nodes):
-            H_local = H[khop[v]]
-            local_ers.append(effective_rank(H_local))
-        local_ers = np.array(local_ers)
-        local_ers = local_ers[~np.isnan(local_ers)]
-        layer_stats.append({
-            'global': global_er,
-            'local_mean': np.mean(local_ers),
-            'local_std': np.std(local_ers),
-            'local_5': np.percentile(local_ers, 5),
-            'local_95': np.percentile(local_ers, 95),
-            'all_local': local_ers,
-        })
-        print(f'  {layer_idx:>6} {global_er:>10.2f} {np.mean(local_ers):>12.2f} '
-              f'{np.std(local_ers):>10.2f} {np.percentile(local_ers, 5):>10.2f} '
-              f'{np.percentile(local_ers, 95):>10.2f}')
-
-    # 画图
-    fig, axes = plt.subplots(1, 2, figsize=(14, 5))
-    layers_x = list(range(len(layer_stats)))
-    ax = axes[0]
-    ax.plot(layers_x, [s['global'] for s in layer_stats], 'b-o', label='Global ER', markersize=8)
-    ax.plot(layers_x, [s['local_mean'] for s in layer_stats], 'r-s', label='Local ER mean', markersize=8)
-    ax.plot(layers_x, [s['local_5'] for s in layer_stats], 'g-^', label='Local ER 5% percentile', markersize=8)
-    ax.set_xlabel('Layer')
-    ax.set_ylabel('Effective Rank')
-    ax.set_title(f'{ds_name}: Global vs Local Effective Rank')
-    ax.legend()
-    ax.grid(alpha=0.3)
-
-    ax = axes[1]
-    colors = ['tab:blue', 'tab:orange', 'tab:green', 'tab:red', 'tab:purple']
-    for layer_idx in [1, 2, 4]:
-        if layer_idx < len(layer_stats):
-            ax.hist(layer_stats[layer_idx]['all_local'], bins=40, alpha=0.5,
-                    label=f'Layer {layer_idx}', color=colors[layer_idx])
-    ax.set_xlabel('Local Effective Rank')
-    ax.set_ylabel('Count')
-    ax.set_title(f'{ds_name}: Distribution of Local ER')
-    ax.legend()
-    ax.grid(alpha=0.3)
-
-    plt.tight_layout()
-    plt.savefig(f'/tmp/local_er_{ds_name}.png', dpi=150)
-    plt.show()
-    print(f'  图已保存到 /tmp/local_er_{ds_name}.png')
+    print(f'{"Layer":>6} {"Intra-dist":>12} {"Inter-dist":>12} {"Ratio(Intra/Inter)":>20}')
+    for l in range(len(reps)):
+        intra, inter = intra_inter_distances(reps[l], communities)
+        ratio = intra / (inter + 1e-8)
+        print(f'{l:>6} {intra:>12.4f} {inter:>12.4f} {ratio:>20.4f}')
