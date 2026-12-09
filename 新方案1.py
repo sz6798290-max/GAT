@@ -5,17 +5,16 @@ import torch.nn.functional as F
 import networkx as nx
 import matplotlib.pyplot as plt
 from torch_geometric.datasets import Planetoid, WikipediaNetwork
-from torch_geometric.utils import to_undirected, remove_self_loops, to_networkx
+from torch_geometric.utils import to_undirected, remove_self_loops
 from torch_geometric.nn import GCNConv
 
 device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 print(f'Using device: {device}')
 
 # ============================================================
-# 有效秩：奇异值谱的归一化熵的指数
+# 有效秩
 # ============================================================
 def effective_rank(H):
-    """H: (n, d) 表示矩阵。返回有效秩（有效维度数）。"""
     H = H - H.mean(dim=0, keepdim=True)
     try:
         s = torch.linalg.svdvals(H)
@@ -70,10 +69,13 @@ def load_dataset(name):
     return data
 
 # ============================================================
-# 局部邻域集合（k-hop）
+# k-hop 邻域（修复版：直接用边列表建图）
 # ============================================================
 def get_khop_neighbors(edge_index, num_nodes, k=2):
-    G = to_networkx((torch.zeros(num_nodes, 1), edge_index), to_undirected=True)
+    G = nx.Graph()
+    G.add_nodes_from(range(num_nodes))
+    row, col = edge_index.cpu().numpy()
+    G.add_edges_from(zip(row.tolist(), col.tolist()))
     neighbors = {}
     for v in range(num_nodes):
         nbrs = set(nx.single_source_shortest_path_length(G, v, cutoff=k).keys())
@@ -104,24 +106,22 @@ for ds_name in ['Cora', 'Chameleon']:
     with torch.no_grad():
         _, reps = model(data.x, data.edge_index, return_layers=True)
 
-    # 预计算k-hop邻域
     print(f'  计算 {K_HOP}-hop 邻域...')
     khop = get_khop_neighbors(data.edge_index, data.num_nodes, k=K_HOP)
+    avg_nbr = np.mean([len(v) for v in khop.values()])
+    print(f'  平均邻域大小: {avg_nbr:.1f}')
 
-    print(f'\n  全局有效秩 vs. 局部有效秩分布（{K_HOP}-hop邻域）')
+    print(f'\n  全局有效秩 vs. 局部有效秩（{K_HOP}-hop邻域）')
     print(f'  {"Layer":>6} {"GlobalER":>10} {"Local mean":>12} {"Local std":>10} {"Local 5%":>10} {"Local 95%":>10}')
     print('  ' + '-' * 65)
 
     layer_stats = []
     for layer_idx in range(len(reps)):
-        H = reps[layer_idx]  # (N, d)
-        # 全局有效秩
+        H = reps[layer_idx]
         global_er = effective_rank(H)
-        # 局部有效秩
         local_ers = []
         for v in range(data.num_nodes):
-            nbrs = khop[v]
-            H_local = H[nbrs]
+            H_local = H[khop[v]]
             local_ers.append(effective_rank(H_local))
         local_ers = np.array(local_ers)
         local_ers = local_ers[~np.isnan(local_ers)]
@@ -137,11 +137,8 @@ for ds_name in ['Cora', 'Chameleon']:
               f'{np.std(local_ers):>10.2f} {np.percentile(local_ers, 5):>10.2f} '
               f'{np.percentile(local_ers, 95):>10.2f}')
 
-    # ============================================================
-    # 画图：全局有效秩 vs 局部有效秩的5%分位数
-    # ============================================================
+    # 画图
     fig, axes = plt.subplots(1, 2, figsize=(14, 5))
-
     layers_x = list(range(len(layer_stats)))
     ax = axes[0]
     ax.plot(layers_x, [s['global'] for s in layer_stats], 'b-o', label='Global ER', markersize=8)
@@ -153,7 +150,6 @@ for ds_name in ['Cora', 'Chameleon']:
     ax.legend()
     ax.grid(alpha=0.3)
 
-    # 局部有效秩分布：layer 1, 2, 4 各画一个直方图
     ax = axes[1]
     colors = ['tab:blue', 'tab:orange', 'tab:green', 'tab:red', 'tab:purple']
     for layer_idx in [1, 2, 4]:
