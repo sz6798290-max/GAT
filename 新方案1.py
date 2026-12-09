@@ -3,13 +3,13 @@ import torch
 import torch.nn.functional as F
 import networkx as nx
 import matplotlib.pyplot as plt
-import community as community_louvain  # python-louvain
+import community as community_louvain
 from torch_geometric.datasets import Planetoid, WikipediaNetwork
 from torch_geometric.utils import to_undirected, remove_self_loops
 from torch_geometric.nn import GCNConv
 
-# 如果没有 community 包：!pip install python-louvain
 device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+print(f'Using device: {device}')
 
 class GCN(torch.nn.Module):
     def __init__(self, in_dim, hidden, out_dim, n_layers=4):
@@ -35,25 +35,29 @@ def get_communities(edge_index, num_nodes):
     partition = community_louvain.best_partition(G, random_state=0)
     return np.array([partition[i] for i in range(num_nodes)])
 
-def intra_inter_distances(H, communities):
-    """返回 (社区内平均距离, 社区间平均距离)"""
+def layered_distances(H, communities):
+    """返回 intra_dist, inter_dist, global_dist, normalized_intra"""
     H = H - H.mean(dim=0, keepdim=True)
-    intra, inter = [], []
     n = H.shape[0]
-    # 采样以加速（全量对 O(N^2) 对大图太慢）
     np.random.seed(0)
     samples = [(np.random.randint(n), np.random.randint(n)) for _ in range(min(5000, n*n))]
+    intra, inter, all_d = [], [], []
     for i, j in samples:
         if i == j: continue
         d = torch.norm(H[i] - H[j]).item()
+        all_d.append(d)
         if communities[i] == communities[j]:
             intra.append(d)
         else:
             inter.append(d)
-    return np.mean(intra), np.mean(inter)
+    intra_m = np.mean(intra)
+    inter_m = np.mean(inter)
+    global_m = np.mean(all_d)
+    return intra_m, inter_m, global_m, intra_m / (global_m + 1e-8)
 
-for ds_name in ['Cora', 'Chameleon']:
-    if ds_name == 'Cora':
+# 数据加载：统一处理 mask 形状
+def load_dataset(name):
+    if name == 'Cora':
         data = Planetoid(root='/tmp/Cora', name='Cora')[0]
     else:
         data = WikipediaNetwork(root='/tmp/Wiki', name='chameleon')[0]
@@ -61,27 +65,56 @@ for ds_name in ['Cora', 'Chameleon']:
     data.edge_index, _ = remove_self_loops(data.edge_index)
     if data.x.is_sparse: data.x = data.x.to_dense()
     data.x = torch.nan_to_num(data.x).float()
-    data = data.to(device)
+    data.y = data.y.long()
+    if data.train_mask.dim() > 1:
+        data.train_mask = data.train_mask[:, 0]
+        data.val_mask = data.val_mask[:, 0]
+        data.test_mask = data.test_mask[:, 0]
+    return data.to(device)
 
+for ds_name in ['Cora', 'Chameleon']:
+    print(f'\n{"="*70}\n{ds_name}\n{"="*70}')
+    data = load_dataset(ds_name)
+    num_classes = int(data.y.max()) + 1
     communities = get_communities(data.edge_index, data.num_nodes)
-    n_comm = len(np.unique(communities))
-    print(f'\n{ds_name}: {n_comm} 个社区 (Louvain)')
+    print(f'  {data.num_nodes} nodes, {len(np.unique(communities))} 个社区 (Louvain)')
 
-    torch.manual_seed(0)
-    model = GCN(data.x.shape[1], 64, int(data.y.max())+1, 4).to(device)
+    torch.manual_seed(0); np.random.seed(0)
+    model = GCN(data.x.shape[1], 64, num_classes, 4).to(device)
     opt = torch.optim.Adam(model.parameters(), lr=0.01, weight_decay=5e-4)
     for _ in range(200):
         model.train(); opt.zero_grad()
         out = model(data.x, data.edge_index)
-        F.cross_entropy(out[data.train_mask], data.y[data.train_mask]).backward()
-        opt.step()
+        loss = F.cross_entropy(out[data.train_mask], data.y[data.train_mask])
+        loss.backward(); opt.step()
 
     model.eval()
     with torch.no_grad():
         _, reps = model(data.x, data.edge_index, return_layers=True)
 
-    print(f'{"Layer":>6} {"Intra-dist":>12} {"Inter-dist":>12} {"Ratio(Intra/Inter)":>20}')
+    print(f'  {"Layer":>6} {"Intra":>10} {"Inter":>10} {"Ratio":>8} {"Norm.Intra":>12}')
+    print('  ' + '-' * 50)
+    records = []
     for l in range(len(reps)):
-        intra, inter = intra_inter_distances(reps[l], communities)
+        intra, inter, glob, norm_intra = layered_distances(reps[l], communities)
         ratio = intra / (inter + 1e-8)
-        print(f'{l:>6} {intra:>12.4f} {inter:>12.4f} {ratio:>20.4f}')
+        print(f'  {l:>6} {intra:>10.4f} {inter:>10.4f} {ratio:>8.4f} {norm_intra:>12.4f}')
+        records.append((l, intra, inter, ratio, norm_intra))
+
+    # 画图：归一化社区内距离
+    fig, axes = plt.subplots(1, 2, figsize=(14, 5))
+    layers = [r[0] for r in records]
+    axes[0].plot(layers, [r[3] for r in records], 'b-o', label='Intra/Inter ratio', markersize=8)
+    axes[0].set_xlabel('Layer'); axes[0].set_ylabel('Ratio')
+    axes[0].set_title(f'{ds_name}: Intra/Inter Ratio')
+    axes[0].legend(); axes[0].grid(alpha=0.3)
+
+    axes[1].plot(layers, [r[4] for r in records], 'r-s', label='Normalized Intra', markersize=8)
+    axes[1].set_xlabel('Layer'); axes[1].set_ylabel('Intra / Global')
+    axes[1].set_title(f'{ds_name}: Normalized Intra-Community Distance')
+    axes[1].legend(); axes[1].grid(alpha=0.3)
+
+    plt.tight_layout()
+    plt.savefig(f'/tmp/echo_chamber_{ds_name}.png', dpi=150)
+    plt.show()
+    print(f'  图已保存到 /tmp/echo_chamber_{ds_name}.png')
