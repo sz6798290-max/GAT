@@ -1,34 +1,21 @@
-
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-import networkx as nx
-from torch_geometric.datasets import Planetoid
-from torch_geometric.data import Data
+from torch_geometric.datasets import Planetoid, WikipediaNetwork
 from torch_geometric.nn import GCNConv
 from torch_geometric.utils import to_undirected, remove_self_loops
 
 device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 print(f'Using device: {device}')
+if device.type != 'cuda':
+    print('WARNING: BF16 autocast 在 CPU 上支持有限，建议用 GPU 跑。')
+    print('Colab: Runtime -> Change runtime type -> T4 GPU')
 
 # ============================================================
-# 排队利用率 ρ：用两端度数的几何平均作为"到达率"代理
+# 模型
 # ============================================================
-def compute_queue_rho(edge_index, num_nodes, hidden_dim=64):
-    """ρ(u,v) = sqrt(deg_u * deg_v) / (sqrt(deg_u * deg_v) + hidden_dim)
-    归一化到 [0,1]。高 ρ = 高负载边（容易拥塞）。"""
-    deg = torch.bincount(edge_index[0], minlength=num_nodes).float()
-    deg = deg.clamp(min=1)
-    row, col = edge_index
-    load = torch.sqrt(deg[row] * deg[col])
-    rho = load / (load + hidden_dim)
-    return rho
-
-# ============================================================
-# 标准 GCN
-# ============================================================
-class StandardGCN(nn.Module):
+class GCN(nn.Module):
     def __init__(self, in_dim, hidden, out_dim, n_layers=2):
         super().__init__()
         self.convs = nn.ModuleList()
@@ -44,26 +31,18 @@ class StandardGCN(nn.Module):
                 x = F.dropout(x, p=0.5, training=self.training)
         return x
 
-# ============================================================
-# 排队感知 GCN：对高 ρ 边降权
-# ============================================================
-class QueueAwareGCN(nn.Module):
-    def __init__(self, in_dim, hidden, out_dim, n_layers=2, rho_init=0.1):
+class MLP(nn.Module):
+    def __init__(self, in_dim, hidden, out_dim, n_layers=2):
         super().__init__()
-        self.convs = nn.ModuleList()
-        self.convs.append(GCNConv(in_dim, hidden))
+        self.fcs = nn.ModuleList()
+        self.fcs.append(nn.Linear(in_dim, hidden))
         for _ in range(n_layers - 2):
-            self.convs.append(GCNConv(hidden, hidden))
-        self.convs.append(GCNConv(hidden, out_dim))
-        # 可学习缩放系数，初始很小 => 接近均匀权重，不会崩
-        self.alpha = nn.Parameter(torch.tensor(rho_init))
-
-    def forward(self, x, edge_index, rho):
-        # 门控：w = exp(-alpha * rho)。alpha=0 时退化为均匀权重。
-        w = torch.exp(-self.alpha * rho)
-        for i, conv in enumerate(self.convs):
-            x = conv(x, edge_index, edge_weight=w)
-            if i < len(self.convs) - 1:
+            self.fcs.append(nn.Linear(hidden, hidden))
+        self.fcs.append(nn.Linear(hidden, out_dim))
+    def forward(self, x, edge_index=None):
+        for i, fc in enumerate(self.fcs):
+            x = fc(x)
+            if i < len(self.fcs) - 1:
                 x = F.relu(x)
                 x = F.dropout(x, p=0.5, training=self.training)
         return x
@@ -71,130 +50,108 @@ class QueueAwareGCN(nn.Module):
 # ============================================================
 # 训练
 # ============================================================
-def train_eval(model, data, use_rho=False, rho=None, seed=0, epochs=200, lr=0.01, wd=5e-4):
+def train_eval(model, data, use_bf16, seed=0, epochs=200, lr=0.01, wd=5e-4):
     torch.manual_seed(seed); np.random.seed(seed)
     model = model.to(device)
     opt = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=wd)
     tm, vm, te = data.train_mask, data.val_mask, data.test_mask
     best_val, best_test = 0, 0
-    for _ in range(epochs):
+    train_losses = []
+
+    for epoch in range(epochs):
         model.train(); opt.zero_grad()
-        out = model(data.x, data.edge_index, rho) if use_rho else model(data.x, data.edge_index)
-        loss = F.cross_entropy(out[tm], data.y[tm])
-        loss.backward(); opt.step()
+        if use_bf16 and device.type == 'cuda':
+            with torch.autocast(device_type='cuda', dtype=torch.bfloat16):
+                out = model(data.x, data.edge_index) if isinstance(model, GCN) else model(data.x)
+                loss = F.cross_entropy(out[tm], data.y[tm])
+        else:
+            out = model(data.x, data.edge_index) if isinstance(model, GCN) else model(data.x)
+            loss = F.cross_entropy(out[tm], data.y[tm])
+        loss.backward()
+        opt.step()
+        train_losses.append(loss.item())
+
         model.eval()
         with torch.no_grad():
-            out = model(data.x, data.edge_index, rho) if use_rho else model(data.x, data.edge_index)
+            if use_bf16 and device.type == 'cuda':
+                with torch.autocast(device_type='cuda', dtype=torch.bfloat16):
+                    out = model(data.x, data.edge_index) if isinstance(model, GCN) else model(data.x)
+                    out = out.float()
+            else:
+                out = model(data.x, data.edge_index) if isinstance(model, GCN) else model(data.x)
             val = (out[vm].argmax(1) == data.y[vm]).float().mean().item()
             if val > best_val:
                 best_val = val
                 best_test = (out[te].argmax(1) == data.y[te]).float().mean().item()
-    return best_test
+    return best_test, train_losses
 
 # ============================================================
-# 合成瓶颈图：两个稠密社区 + 少量桥接边
+# 加载数据
 # ============================================================
-def make_bottleneck_graph(n_per_comm=40, n_bridges=2, feat_dim=16, noise=0.5, seed=0):
-    """两个社区内部稠密，社区之间只有 n_bridges 条边（瓶颈）。
-    任务：二分类（节点属于哪个社区）。需要跨瓶颈传播信息。"""
-    rng = np.random.default_rng(seed)
-    N = 2 * n_per_comm
-    labels = np.array([0]*n_per_comm + [1]*n_per_comm)
-    edges = []
-    # 社区内边
-    for c in range(2):
-        s = c * n_per_comm
-        for i in range(n_per_comm):
-            for j in range(i+1, n_per_comm):
-                if rng.random() < 0.3:
-                    edges.append((s+i, s+j)); edges.append((s+j, s+i))
-    # 桥接边（瓶颈）
-    bridges = []
-    for _ in range(n_bridges):
-        u = rng.integers(0, n_per_comm)
-        v = rng.integers(n_per_comm, N)
-        edges.append((u, v)); edges.append((v, u))
-        bridges.append((u, v))
-    edge_index = torch.tensor(edges, dtype=torch.long).t().contiguous()
-
-    # 特征：每个社区一个均值 + 噪声
-    X = np.zeros((N, feat_dim))
-    X[:n_per_comm] = rng.normal(1.0, noise, (n_per_comm, feat_dim))
-    X[n_per_comm:] = rng.normal(-1.0, noise, (n_per_comm, feat_dim))
-
-    perm = rng.permutation(N)
-    n_train = int(0.5 * N); n_val = int(0.2 * N)
-    train_mask = torch.zeros(N, dtype=torch.bool); train_mask[perm[:n_train]] = True
-    val_mask = torch.zeros(N, dtype=torch.bool); val_mask[perm[n_train:n_train+n_val]] = True
-    test_mask = torch.zeros(N, dtype=torch.bool); test_mask[perm[n_train+n_val:]] = True
-
-    data = Data(x=torch.tensor(X, dtype=torch.float),
-                edge_index=edge_index,
-                y=torch.tensor(labels, dtype=torch.long),
-                train_mask=train_mask, val_mask=val_mask, test_mask=test_mask)
-    return data, bridges
+def load_dataset(name):
+    if name == 'Cora':
+        data = Planetoid(root='/tmp/Cora', name='Cora')[0]
+    elif name == 'Chameleon':
+        data = WikipediaNetwork(root='/tmp/Wiki', name='chameleon')[0]
+    data = data.to(device)
+    data.edge_index = to_undirected(data.edge_index)
+    data.edge_index, _ = remove_self_loops(data.edge_index)
+    if data.x.is_sparse: data.x = data.x.to_dense()
+    data.x = torch.nan_to_num(data.x).float()
+    data.y = data.y.long()
+    if data.train_mask.dim() > 1:
+        data.train_mask = data.train_mask[:, 0]
+        data.val_mask = data.val_mask[:, 0]
+        data.test_mask = data.test_mask[:, 0]
+    return data
 
 # ============================================================
-# 实验
+# 主实验
 # ============================================================
-SEEDS = [0, 1, 2]
-results = {}
+SEEDS = [0, 1, 2, 3, 4]
+all_results = {}
 
-# --- 合成瓶颈图 ---
-print('\n' + '='*60)
-print('合成瓶颈图（2社区 + 2桥接边）')
-print('='*60)
-sbm, bridges = make_bottleneck_graph()
-sbm = sbm.to(device)
-print(f'  nodes={sbm.num_nodes}, edges={sbm.num_edges}, bridges={bridges}')
-rho_sbm = compute_queue_rho(sbm.edge_index, sbm.num_nodes, hidden_dim=64)
+for ds_name in ['Cora', 'Chameleon']:
+    data = load_dataset(ds_name)
+    num_classes = int(data.y.max()) + 1
+    random_baseline = 1.0 / num_classes
+    print(f'\n{"="*70}')
+    print(f'{ds_name}: {data.num_nodes} nodes, {data.num_edges} edges, '
+          f'{num_classes} classes (random baseline = {random_baseline:.3f})')
+    print(f'{"="*70}')
 
-for name, model_cls, use_rho in [('Standard', StandardGCN, False), ('QueueAware', QueueAwareGCN, True)]:
-    accs = []
-    for s in SEEDS:
-        m = model_cls(sbm.x.shape[1], 64, 2, 2)
-        accs.append(train_eval(m, sbm, use_rho=use_rho, rho=rho_sbm, seed=s))
-    results[('SBM', name)] = (np.mean(accs), np.std(accs))
-    print(f'  {name:>12}: {np.mean(accs):.4f} ± {np.std(accs):.4f}')
-
-# --- Cora ---
-print('\n' + '='*60)
-print('Cora')
-print('='*60)
-cora = Planetoid(root='/tmp/Cora', name='Cora')[0].to(device)
-cora.edge_index = to_undirected(cora.edge_index)
-cora.edge_index, _ = remove_self_loops(cora.edge_index)
-if cora.x.is_sparse: cora.x = cora.x.to_dense()
-cora.x = torch.nan_to_num(cora.x).float()
-print(f'  nodes={cora.num_nodes}, edges={cora.num_edges}, classes={int(cora.y.max())+1}')
-rho_cora = compute_queue_rho(cora.edge_index, cora.num_nodes, hidden_dim=64)
-
-for name, model_cls, use_rho in [('Standard', StandardGCN, False), ('QueueAware', QueueAwareGCN, True)]:
-    accs = []
-    for s in SEEDS:
-        m = model_cls(cora.x.shape[1], 64, int(cora.y.max())+1, 2)
-        accs.append(train_eval(m, cora, use_rho=use_rho, rho=rho_cora, seed=s))
-    results[('Cora', name)] = (np.mean(accs), np.std(accs))
-    print(f'  {name:>12}: {np.mean(accs):.4f} ± {np.std(accs):.4f}')
-
-# --- 学到的 alpha ---
-print('\n' + '='*60)
-print('学到的 alpha（越大 = 对高负载边降权越狠）')
-print('='*60)
-for ds_name, data, rho in [('SBM', sbm, rho_sbm), ('Cora', cora, rho_cora)]:
-    m = QueueAwareGCN(data.x.shape[1], 64, int(data.y.max())+1, 2).to(device)
-    opt = torch.optim.Adam(m.parameters(), lr=0.01, weight_decay=5e-4)
-    for _ in range(200):
-        m.train(); opt.zero_grad()
-        out = m(data.x, data.edge_index, rho)
-        loss = F.cross_entropy(out[data.train_mask], data.y[data.train_mask])
-        loss.backward(); opt.step()
-    print(f'  {ds_name}: alpha = {m.alpha.item():.4f}')
+    for model_name, model_cls in [('GCN', GCN), ('MLP', MLP)]:
+        for use_bf16, dtype_name in [(False, 'FP32'), (True, 'BF16')]:
+            accs = []
+            crash_count = 0
+            for seed in SEEDS:
+                m = model_cls(data.x.shape[1], 64, num_classes, 2)
+                acc, losses = train_eval(m, data, use_bf16=use_bf16, seed=seed)
+                accs.append(acc)
+                if acc < random_baseline * 1.5:
+                    crash_count += 1
+                # 打印第一个种子的最终 loss
+                if seed == 0:
+                    print(f'  {model_name:>4} {dtype_name:>5} | seed=0 '
+                          f'acc={acc:.4f}, final_loss={losses[-1]:.4f}')
+            mean_acc = np.mean(accs)
+            std_acc = np.std(accs)
+            all_results[(ds_name, model_name, dtype_name)] = (mean_acc, std_acc, crash_count)
+            print(f'  {model_name:>4} {dtype_name:>5} | '
+                  f'acc={mean_acc:.4f} ± {std_acc:.4f}, '
+                  f'crash={crash_count}/{len(SEEDS)}')
 
 # ============================================================
 # 汇总
 # ============================================================
 print('\n\n================ 汇总 ================')
-print(f"{'Dataset':>8} {'Model':>12} {'TestAcc':>18}")
-for (ds, name), (m, s) in results.items():
-    print(f"{ds:>8} {name:>12} {m:.4f} ± {s:.4f}")
+print(f"{'Dataset':>10} {'Model':>5} {'Dtype':>6} {'Acc':>10} {'Std':>8} {'Crash':>8} {'Δ(BF16-FP32)':>15}")
+print('-' * 75)
+for ds_name in ['Cora', 'Chameleon']:
+    for model_name in ['GCN', 'MLP']:
+        fp32_m, fp32_s, _ = all_results[(ds_name, model_name, 'FP32')]
+        bf16_m, bf16_s, bf16_c = all_results[(ds_name, model_name, 'BF16')]
+        delta = bf16_m - fp32_m
+        print(f"{ds_name:>10} {model_name:>5} {'FP32':>6} {fp32_m:>10.4f} {fp32_s:>8.4f} {'-':>8} {'-':>15}")
+        print(f"{'':>10} {'':>5} {'BF16':>6} {bf16_m:>10.4f} {bf16_s:>8.4f} {bf16_c:>8} {delta:>+15.4f}")
+    print('-' * 75)
