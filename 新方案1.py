@@ -2,88 +2,52 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import networkx as nx
+import matplotlib.pyplot as plt
 from torch_geometric.datasets import Planetoid, WikipediaNetwork
+from torch_geometric.utils import to_undirected, remove_self_loops, to_networkx
 from torch_geometric.nn import GCNConv
-from torch_geometric.utils import to_undirected, remove_self_loops
 
 device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 print(f'Using device: {device}')
-if device.type != 'cuda':
-    print('WARNING: BF16 autocast 在 CPU 上支持有限，建议用 GPU 跑。')
-    print('Colab: Runtime -> Change runtime type -> T4 GPU')
 
 # ============================================================
-# 模型
+# 有效秩：奇异值谱的归一化熵的指数
+# ============================================================
+def effective_rank(H):
+    """H: (n, d) 表示矩阵。返回有效秩（有效维度数）。"""
+    H = H - H.mean(dim=0, keepdim=True)
+    try:
+        s = torch.linalg.svdvals(H)
+    except Exception:
+        return float('nan')
+    s = s[s > 1e-10]
+    if len(s) == 0:
+        return 0.0
+    p = s / s.sum()
+    entropy = -(p * torch.log(p)).sum()
+    return float(torch.exp(entropy).item())
+
+# ============================================================
+# GCN
 # ============================================================
 class GCN(nn.Module):
-    def __init__(self, in_dim, hidden, out_dim, n_layers=2):
+    def __init__(self, in_dim, hidden, out_dim, n_layers=4):
         super().__init__()
         self.convs = nn.ModuleList()
         self.convs.append(GCNConv(in_dim, hidden))
         for _ in range(n_layers - 2):
             self.convs.append(GCNConv(hidden, hidden))
         self.convs.append(GCNConv(hidden, out_dim))
-    def forward(self, x, edge_index):
+    def forward(self, x, edge_index, return_layers=False):
+        reps = [x.detach().cpu()]
         for i, conv in enumerate(self.convs):
             x = conv(x, edge_index)
             if i < len(self.convs) - 1:
                 x = F.relu(x)
                 x = F.dropout(x, p=0.5, training=self.training)
-        return x
-
-class MLP(nn.Module):
-    def __init__(self, in_dim, hidden, out_dim, n_layers=2):
-        super().__init__()
-        self.fcs = nn.ModuleList()
-        self.fcs.append(nn.Linear(in_dim, hidden))
-        for _ in range(n_layers - 2):
-            self.fcs.append(nn.Linear(hidden, hidden))
-        self.fcs.append(nn.Linear(hidden, out_dim))
-    def forward(self, x, edge_index=None):
-        for i, fc in enumerate(self.fcs):
-            x = fc(x)
-            if i < len(self.fcs) - 1:
-                x = F.relu(x)
-                x = F.dropout(x, p=0.5, training=self.training)
-        return x
-
-# ============================================================
-# 训练
-# ============================================================
-def train_eval(model, data, use_bf16, seed=0, epochs=200, lr=0.01, wd=5e-4):
-    torch.manual_seed(seed); np.random.seed(seed)
-    model = model.to(device)
-    opt = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=wd)
-    tm, vm, te = data.train_mask, data.val_mask, data.test_mask
-    best_val, best_test = 0, 0
-    train_losses = []
-
-    for epoch in range(epochs):
-        model.train(); opt.zero_grad()
-        if use_bf16 and device.type == 'cuda':
-            with torch.autocast(device_type='cuda', dtype=torch.bfloat16):
-                out = model(data.x, data.edge_index) if isinstance(model, GCN) else model(data.x)
-                loss = F.cross_entropy(out[tm], data.y[tm])
-        else:
-            out = model(data.x, data.edge_index) if isinstance(model, GCN) else model(data.x)
-            loss = F.cross_entropy(out[tm], data.y[tm])
-        loss.backward()
-        opt.step()
-        train_losses.append(loss.item())
-
-        model.eval()
-        with torch.no_grad():
-            if use_bf16 and device.type == 'cuda':
-                with torch.autocast(device_type='cuda', dtype=torch.bfloat16):
-                    out = model(data.x, data.edge_index) if isinstance(model, GCN) else model(data.x)
-                    out = out.float()
-            else:
-                out = model(data.x, data.edge_index) if isinstance(model, GCN) else model(data.x)
-            val = (out[vm].argmax(1) == data.y[vm]).float().mean().item()
-            if val > best_val:
-                best_val = val
-                best_test = (out[te].argmax(1) == data.y[te]).float().mean().item()
-    return best_test, train_losses
+            reps.append(x.detach().cpu())
+        return (x, reps) if return_layers else x
 
 # ============================================================
 # 加载数据
@@ -106,52 +70,103 @@ def load_dataset(name):
     return data
 
 # ============================================================
-# 主实验
+# 局部邻域集合（k-hop）
 # ============================================================
-SEEDS = [0, 1, 2, 3, 4]
-all_results = {}
+def get_khop_neighbors(edge_index, num_nodes, k=2):
+    G = to_networkx((torch.zeros(num_nodes, 1), edge_index), to_undirected=True)
+    neighbors = {}
+    for v in range(num_nodes):
+        nbrs = set(nx.single_source_shortest_path_length(G, v, cutoff=k).keys())
+        neighbors[v] = sorted(nbrs)
+    return neighbors
+
+# ============================================================
+# 实验
+# ============================================================
+N_LAYERS = 4
+K_HOP = 2
 
 for ds_name in ['Cora', 'Chameleon']:
+    print(f'\n{"="*70}\n{ds_name}\n{"="*70}')
     data = load_dataset(ds_name)
     num_classes = int(data.y.max()) + 1
-    random_baseline = 1.0 / num_classes
-    print(f'\n{"="*70}')
-    print(f'{ds_name}: {data.num_nodes} nodes, {data.num_edges} edges, '
-          f'{num_classes} classes (random baseline = {random_baseline:.3f})')
-    print(f'{"="*70}')
+    print(f'  nodes={data.num_nodes}, edges={data.num_edges}, classes={num_classes}')
 
-    for model_name, model_cls in [('GCN', GCN), ('MLP', MLP)]:
-        for use_bf16, dtype_name in [(False, 'FP32'), (True, 'BF16')]:
-            accs = []
-            crash_count = 0
-            for seed in SEEDS:
-                m = model_cls(data.x.shape[1], 64, num_classes, 2)
-                acc, losses = train_eval(m, data, use_bf16=use_bf16, seed=seed)
-                accs.append(acc)
-                if acc < random_baseline * 1.5:
-                    crash_count += 1
-                # 打印第一个种子的最终 loss
-                if seed == 0:
-                    print(f'  {model_name:>4} {dtype_name:>5} | seed=0 '
-                          f'acc={acc:.4f}, final_loss={losses[-1]:.4f}')
-            mean_acc = np.mean(accs)
-            std_acc = np.std(accs)
-            all_results[(ds_name, model_name, dtype_name)] = (mean_acc, std_acc, crash_count)
-            print(f'  {model_name:>4} {dtype_name:>5} | '
-                  f'acc={mean_acc:.4f} ± {std_acc:.4f}, '
-                  f'crash={crash_count}/{len(SEEDS)}')
+    torch.manual_seed(0); np.random.seed(0)
+    model = GCN(data.x.shape[1], 64, num_classes, N_LAYERS).to(device)
+    opt = torch.optim.Adam(model.parameters(), lr=0.01, weight_decay=5e-4)
+    for _ in range(200):
+        model.train(); opt.zero_grad()
+        out = model(data.x, data.edge_index)
+        loss = F.cross_entropy(out[data.train_mask], data.y[data.train_mask])
+        loss.backward(); opt.step()
+    model.eval()
+    with torch.no_grad():
+        _, reps = model(data.x, data.edge_index, return_layers=True)
 
-# ============================================================
-# 汇总
-# ============================================================
-print('\n\n================ 汇总 ================')
-print(f"{'Dataset':>10} {'Model':>5} {'Dtype':>6} {'Acc':>10} {'Std':>8} {'Crash':>8} {'Δ(BF16-FP32)':>15}")
-print('-' * 75)
-for ds_name in ['Cora', 'Chameleon']:
-    for model_name in ['GCN', 'MLP']:
-        fp32_m, fp32_s, _ = all_results[(ds_name, model_name, 'FP32')]
-        bf16_m, bf16_s, bf16_c = all_results[(ds_name, model_name, 'BF16')]
-        delta = bf16_m - fp32_m
-        print(f"{ds_name:>10} {model_name:>5} {'FP32':>6} {fp32_m:>10.4f} {fp32_s:>8.4f} {'-':>8} {'-':>15}")
-        print(f"{'':>10} {'':>5} {'BF16':>6} {bf16_m:>10.4f} {bf16_s:>8.4f} {bf16_c:>8} {delta:>+15.4f}")
-    print('-' * 75)
+    # 预计算k-hop邻域
+    print(f'  计算 {K_HOP}-hop 邻域...')
+    khop = get_khop_neighbors(data.edge_index, data.num_nodes, k=K_HOP)
+
+    print(f'\n  全局有效秩 vs. 局部有效秩分布（{K_HOP}-hop邻域）')
+    print(f'  {"Layer":>6} {"GlobalER":>10} {"Local mean":>12} {"Local std":>10} {"Local 5%":>10} {"Local 95%":>10}')
+    print('  ' + '-' * 65)
+
+    layer_stats = []
+    for layer_idx in range(len(reps)):
+        H = reps[layer_idx]  # (N, d)
+        # 全局有效秩
+        global_er = effective_rank(H)
+        # 局部有效秩
+        local_ers = []
+        for v in range(data.num_nodes):
+            nbrs = khop[v]
+            H_local = H[nbrs]
+            local_ers.append(effective_rank(H_local))
+        local_ers = np.array(local_ers)
+        local_ers = local_ers[~np.isnan(local_ers)]
+        layer_stats.append({
+            'global': global_er,
+            'local_mean': np.mean(local_ers),
+            'local_std': np.std(local_ers),
+            'local_5': np.percentile(local_ers, 5),
+            'local_95': np.percentile(local_ers, 95),
+            'all_local': local_ers,
+        })
+        print(f'  {layer_idx:>6} {global_er:>10.2f} {np.mean(local_ers):>12.2f} '
+              f'{np.std(local_ers):>10.2f} {np.percentile(local_ers, 5):>10.2f} '
+              f'{np.percentile(local_ers, 95):>10.2f}')
+
+    # ============================================================
+    # 画图：全局有效秩 vs 局部有效秩的5%分位数
+    # ============================================================
+    fig, axes = plt.subplots(1, 2, figsize=(14, 5))
+
+    layers_x = list(range(len(layer_stats)))
+    ax = axes[0]
+    ax.plot(layers_x, [s['global'] for s in layer_stats], 'b-o', label='Global ER', markersize=8)
+    ax.plot(layers_x, [s['local_mean'] for s in layer_stats], 'r-s', label='Local ER mean', markersize=8)
+    ax.plot(layers_x, [s['local_5'] for s in layer_stats], 'g-^', label='Local ER 5% percentile', markersize=8)
+    ax.set_xlabel('Layer')
+    ax.set_ylabel('Effective Rank')
+    ax.set_title(f'{ds_name}: Global vs Local Effective Rank')
+    ax.legend()
+    ax.grid(alpha=0.3)
+
+    # 局部有效秩分布：layer 1, 2, 4 各画一个直方图
+    ax = axes[1]
+    colors = ['tab:blue', 'tab:orange', 'tab:green', 'tab:red', 'tab:purple']
+    for layer_idx in [1, 2, 4]:
+        if layer_idx < len(layer_stats):
+            ax.hist(layer_stats[layer_idx]['all_local'], bins=40, alpha=0.5,
+                    label=f'Layer {layer_idx}', color=colors[layer_idx])
+    ax.set_xlabel('Local Effective Rank')
+    ax.set_ylabel('Count')
+    ax.set_title(f'{ds_name}: Distribution of Local ER')
+    ax.legend()
+    ax.grid(alpha=0.3)
+
+    plt.tight_layout()
+    plt.savefig(f'/tmp/local_er_{ds_name}.png', dpi=150)
+    plt.show()
+    print(f'  图已保存到 /tmp/local_er_{ds_name}.png')
