@@ -2,6 +2,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 import networkx as nx
+import matplotlib.pyplot as plt
 from torch_geometric.datasets import Planetoid, WikipediaNetwork
 from torch_geometric.utils import to_undirected, remove_self_loops
 from torch_geometric.nn import GCNConv
@@ -26,9 +27,8 @@ class GCN(torch.nn.Module):
         return (x, reps) if return_layers else x
 
 def local_gram_entropy(H, idx):
-    """对索引集合 idx 的表示，算 Gram 矩阵特征值熵"""
-    H_sub = H[idx]  # (m, d)
-    G = H_sub @ H_sub.T  # (m, m)
+    H_sub = H[idx]
+    G = H_sub @ H_sub.T
     eigvals = torch.linalg.eigvalsh(G).clamp(min=1e-10)
     p = eigvals / eigvals.sum()
     return float(-(p * torch.log(p)).sum().item())
@@ -69,23 +69,39 @@ for ds_name in ['Cora', 'Chameleon']:
         opt.step()
     model.eval()
     with torch.no_grad():
-        _, reps = model(data.x, data.edge_index, return_layers=True)
+        out, reps = model(data.x, data.edge_index, return_layers=True)
 
-    # 采样 300 个节点
-    np.random.seed(0)
-    sample_nodes = np.random.choice(data.num_nodes, min(300, data.num_nodes), replace=False)
+    # 最终层 LocalTC（全部测试节点，不只采样）
+    H_final = reps[-1]
+    test_nodes = data.test_mask.nonzero(as_tuple=True)[0].cpu().numpy()
+    local_tcs = []
+    for v in test_nodes:
+        idx = get_khop(G, int(v), k=2)
+        if len(idx) >= 3:
+            local_tcs.append(local_gram_entropy(H_final, idx))
+        else:
+            local_tcs.append(float('nan'))
+    local_tcs = np.array(local_tcs)
 
-    print(f'{"Layer":>6} {"GlobalTC":>10} {"LocalTC_mean":>14} {"LocalTC_5%":>12} {"LocalTC_95%":>12}')
-    for l in range(len(reps)):
-        H = reps[l]
-        # 全局 TC：整个表示矩阵的 Gram 矩阵特征值熵
-        global_tc = local_gram_entropy(H, list(range(H.shape[0])))
-        # 节点级 TC
-        local_vals = []
-        for v in sample_nodes:
-            idx = get_khop(G, v, k=2)
-            if len(idx) >= 3:
-                local_vals.append(local_gram_entropy(H, idx))
-        local_vals = np.array(local_vals)
-        print(f'{l:>6} {global_tc:>10.4f} {local_vals.mean():>14.4f} '
-              f'{np.percentile(local_vals, 5):>12.4f} {np.percentile(local_vals, 95):>12.4f}')
+    # 预测准确率
+    pred = out.argmax(1).cpu().numpy()
+    y_np = data.y.cpu().numpy()
+    correct = (pred[test_nodes] == y_np[test_nodes]).astype(float)
+
+    # 按 LocalTC 分桶
+    valid = ~np.isnan(local_tcs)
+    local_tcs_v = local_tcs[valid]
+    correct_v = correct[valid]
+
+    print(f'  测试节点数: {len(local_tcs_v)}')
+    print(f'  {"LocalTC区间":>20} {"节点数":>8} {"准确率":>10}')
+    quantiles = np.percentile(local_tcs_v, [0, 20, 40, 60, 80, 100])
+    for i in range(5):
+        lo, hi = quantiles[i], quantiles[i+1]
+        mask = (local_tcs_v >= lo) & (local_tcs_v <= hi)
+        if mask.sum() > 0:
+            print(f'  [{lo:.4f}, {hi:.4f}]  {mask.sum():>8} {correct_v[mask].mean():>10.4f}')
+
+    # 相关系数
+    corr = np.corrcoef(local_tcs_v, correct_v)[0, 1]
+    print(f'\n  LocalTC vs 准确率 相关系数: {corr:.4f}')
