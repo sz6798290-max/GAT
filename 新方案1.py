@@ -1,72 +1,122 @@
 import numpy as np
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
-import scipy.sparse as sp
-from scipy.sparse.linalg import lobpcg
 from torch_geometric.datasets import Planetoid, WikipediaNetwork
-from torch_geometric.utils import to_undirected, remove_self_loops
-from torch_geometric.nn import GCNConv
+from torch_geometric.utils import to_undirected, remove_self_loops, degree
 
 device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 print(f'Using device: {device}')
 
 # ============================================================
-# 1. 谱位置编码（修复版：小图稠密分解，大图 lobpcg）
+# 模糊相似度（高斯核，只在边上计算）
 # ============================================================
-def spectral_positional_encoding(edge_index, num_nodes, k=8, dense_threshold=5000):
-    row, col = edge_index.cpu().numpy()
-    A = sp.coo_matrix((np.ones(len(row)), (row, col)), shape=(num_nodes, num_nodes))
-    A = A + A.T
-    A = (A > 0).astype(np.float64) + sp.eye(num_nodes)
-    deg = np.array(A.sum(1)).flatten()
-    D_inv_sqrt = sp.diags(1.0 / np.sqrt(deg))
-    L_sym = sp.eye(num_nodes) - D_inv_sqrt @ A @ D_inv_sqrt
-    L_sym = (L_sym + L_sym.T) / 2  # 强制对称
-
-    if num_nodes <= dense_threshold:
-        # 小图：稠密特征分解，绝对稳定
-        L_dense = L_sym.toarray()
-        vals, vecs = np.linalg.eigh(L_dense)
-        idx = np.argsort(vals)[1:k+1]  # 跳过第一个平凡特征值 0
-        pos_enc = vecs[:, idx]
-    else:
-        # 大图：lobpcg
-        X = np.random.randn(num_nodes, k+1)
-        vals, vecs = lobpcg(L_sym.tocsr(), X, largest=False, maxiter=1000, tol=1e-6)
-        idx = np.argsort(vals)[1:k+1]
-        pos_enc = vecs[:, idx]
-
-    # 行归一化
-    norms = np.linalg.norm(pos_enc, axis=1, keepdims=True)
-    norms[norms < 1e-8] = 1.0
-    pos_enc = pos_enc / norms
-    return torch.tensor(pos_enc, dtype=torch.float, device=device)
+def compute_fuzzy_similarity(x, edge_index, sigma=None):
+    """R(u,v) = exp(-||x_u - x_v||^2 / (2*sigma^2))，只对边上的对计算"""
+    row, col = edge_index
+    diff = x[row] - x[col]
+    dist_sq = (diff ** 2).sum(dim=-1)
+    if sigma is None:
+        # 自动取距离的中位数作为 sigma
+        sigma = dist_sq.median().clamp(min=1e-6).sqrt()
+    R = torch.exp(-dist_sq / (2 * sigma ** 2))
+    return R
 
 # ============================================================
-# 2. GCN
+# 标准 GCN
 # ============================================================
-class GCN(torch.nn.Module):
+class StandardGCNLayer(nn.Module):
+    def __init__(self, in_dim, out_dim):
+        super().__init__()
+        self.lin = nn.Linear(in_dim, out_dim, bias=False)
+    def forward(self, x, edge_index):
+        row, col = edge_index
+        h = self.lin(x)
+        deg = degree(row, x.size(0), dtype=x.dtype).clamp(min=1)
+        norm = deg.pow(-0.5)
+        msg = h[col] * (norm[row] * norm[col]).unsqueeze(-1)
+        out = torch.zeros_like(h)
+        out.index_add_(0, row, msg)
+        return out
+
+class StandardGCN(nn.Module):
     def __init__(self, in_dim, hidden, out_dim, n_layers=2):
         super().__init__()
-        self.convs = torch.nn.ModuleList()
-        self.convs.append(GCNConv(in_dim, hidden))
-        for _ in range(n_layers - 2):
-            self.convs.append(GCNConv(hidden, hidden))
-        self.convs.append(GCNConv(hidden, out_dim))
+        dims = [in_dim] + [hidden] * (n_layers - 1) + [out_dim]
+        self.layers = nn.ModuleList([StandardGCNLayer(dims[i], dims[i+1]) for i in range(n_layers)])
     def forward(self, x, edge_index):
-        for i, conv in enumerate(self.convs):
-            x = conv(x, edge_index)
-            if i < len(self.convs) - 1:
+        for i, layer in enumerate(self.layers):
+            x = layer(x, edge_index)
+            if i < len(self.layers) - 1:
                 x = F.relu(x)
                 x = F.dropout(x, p=0.5, training=self.training)
         return x
 
 # ============================================================
-# 3. 训练与评估
+# 模糊粗糙 GCN（双通道聚合）
 # ============================================================
-def train_eval(model, data, seed=0, epochs=200, lr=0.01, wd=5e-4):
+class FRSGCNLayer(nn.Module):
+    def __init__(self, in_dim, out_dim, lambda_thresh=0.5):
+        super().__init__()
+        self.lin = nn.Linear(in_dim, out_dim, bias=False)
+        self.lambda_thresh = lambda_thresh
+        # 可学习平衡参数 alpha，初始化为 0.5
+        self.alpha_raw = nn.Parameter(torch.tensor(0.0))
+
+    def forward(self, x, edge_index, R):
+        """
+        x: (N, d) 节点特征
+        edge_index: (2, E) 边
+        R: (E,) 每条边的模糊相似度
+        """
+        row, col = edge_index
+        h = self.lin(x)
+
+        # 度归一化
+        deg = degree(row, x.size(0), dtype=x.dtype).clamp(min=1)
+        norm = deg.pow(-0.5)
+        norm_factor = (norm[row] * norm[col]).unsqueeze(-1)
+
+        # 下近似权重：高相似度保留，低相似度置零
+        w_lower = torch.where(R >= self.lambda_thresh, R, torch.zeros_like(R))
+        # 上近似权重：所有相似度都保留（温和变换）
+        w_upper = torch.sqrt(R.clamp(min=1e-8))
+
+        # 两个通道的聚合
+        msg_lower = h[col] * norm_factor * w_lower.unsqueeze(-1)
+        msg_upper = h[col] * norm_factor * w_upper.unsqueeze(-1)
+        agg_lower = torch.zeros_like(h)
+        agg_upper = torch.zeros_like(h)
+        agg_lower.index_add_(0, row, msg_lower)
+        agg_upper.index_add_(0, row, msg_upper)
+
+        # 可学习平衡
+        alpha = torch.sigmoid(self.alpha_raw)
+        out = alpha * agg_lower + (1 - alpha) * agg_upper
+        return out, alpha
+
+class FRSGCN(nn.Module):
+    def __init__(self, in_dim, hidden, out_dim, n_layers=2, lambda_thresh=0.5):
+        super().__init__()
+        dims = [in_dim] + [hidden] * (n_layers - 1) + [out_dim]
+        self.layers = nn.ModuleList([FRSGCNLayer(dims[i], dims[i+1], lambda_thresh) for i in range(n_layers)])
+
+    def forward(self, x, edge_index, R, return_alpha=False):
+        alphas = []
+        for i, layer in enumerate(self.layers):
+            x, a = layer(x, edge_index, R)
+            alphas.append(a.item())
+            if i < len(self.layers) - 1:
+                x = F.relu(x)
+                x = F.dropout(x, p=0.5, training=self.training)
+        return (x, alphas) if return_alpha else x
+
+# ============================================================
+# 训练
+# ============================================================
+def train_eval_standard(data, seed=0, epochs=200, lr=0.01, wd=5e-4):
     torch.manual_seed(seed); np.random.seed(seed)
-    model = model.to(device)
+    model = StandardGCN(data.x.shape[1], 64, int(data.y.max())+1, 2).to(device)
     opt = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=wd)
     tm, vm, te = data.train_mask, data.val_mask, data.test_mask
     best_val, best_test = 0, 0
@@ -84,8 +134,29 @@ def train_eval(model, data, seed=0, epochs=200, lr=0.01, wd=5e-4):
                 best_test = (out[te].argmax(1) == data.y[te]).float().mean().item()
     return best_test
 
+def train_eval_frs(data, R, seed=0, epochs=200, lr=0.01, wd=5e-4, lambda_thresh=0.5):
+    torch.manual_seed(seed); np.random.seed(seed)
+    model = FRSGCN(data.x.shape[1], 64, int(data.y.max())+1, 2, lambda_thresh).to(device)
+    opt = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=wd)
+    tm, vm, te = data.train_mask, data.val_mask, data.test_mask
+    best_val, best_test, best_alpha = 0, 0, None
+    for _ in range(epochs):
+        model.train(); opt.zero_grad()
+        out, alphas = model(data.x, data.edge_index, R, return_alpha=True)
+        loss = F.cross_entropy(out[tm], data.y[tm])
+        loss.backward(); opt.step()
+        model.eval()
+        with torch.no_grad():
+            out, alphas = model(data.x, data.edge_index, R, return_alpha=True)
+            val = (out[vm].argmax(1) == data.y[vm]).float().mean().item()
+            if val > best_val:
+                best_val = val
+                best_test = (out[te].argmax(1) == data.y[te]).float().mean().item()
+                best_alpha = alphas
+    return best_test, best_alpha
+
 # ============================================================
-# 4. 数据加载
+# 加载数据
 # ============================================================
 def load_dataset(name):
     if name == 'Cora':
@@ -105,10 +176,10 @@ def load_dataset(name):
     return data
 
 # ============================================================
-# 5. 实验
+# 实验
 # ============================================================
 SEEDS = [0, 1, 2]
-K = 8
+LAMBDA = 0.5
 
 for ds_name in ['Cora', 'Chameleon']:
     print(f'\n{"="*70}\n{ds_name}\n{"="*70}')
@@ -116,23 +187,24 @@ for ds_name in ['Cora', 'Chameleon']:
     num_classes = int(data.y.max()) + 1
     print(f'  nodes={data.num_nodes}, edges={data.num_edges}, classes={num_classes}')
 
-    print('  计算谱位置编码...')
-    pos_enc = spectral_positional_encoding(data.edge_index, data.num_nodes, k=K)
-    print(f'  pos_enc shape: {pos_enc.shape}, 范围: [{pos_enc.min().item():.3f}, {pos_enc.max().item():.3f}]')
+    # 计算边上的模糊相似度
+    R = compute_fuzzy_similarity(data.x, data.edge_index)
+    print(f'  模糊相似度: mean={R.mean().item():.3f}, std={R.std().item():.3f}, '
+          f'>lambda 比例={(R >= LAMBDA).float().mean().item():.3f}')
 
     # 标准 GCN
-    accs_base = []
+    accs_std = []
     for s in SEEDS:
-        m = GCN(data.x.shape[1], 64, num_classes, 2)
-        accs_base.append(train_eval(m, data, seed=s))
-    print(f'  GCN (baseline):     {np.mean(accs_base):.4f} ± {np.std(accs_base):.4f}')
+        accs_std.append(train_eval_standard(data, seed=s))
+    print(f'  Standard GCN:   {np.mean(accs_std):.4f} ± {np.std(accs_std):.4f}')
 
-    # GCN + 谱编码
-    data_aug = data.clone()
-    data_aug.x = torch.cat([data.x, pos_enc], dim=1)
-    accs_aug = []
+    # FRS-GCN
+    accs_frs = []
+    alphas_all = []
     for s in SEEDS:
-        m = GCN(data_aug.x.shape[1], 64, num_classes, 2)
-        accs_aug.append(train_eval(m, data_aug, seed=s))
-    print(f'  GCN + Spectral PE:  {np.mean(accs_aug):.4f} ± {np.std(accs_aug):.4f}')
-    print(f'  Δ:                  {np.mean(accs_aug) - np.mean(accs_base):+.4f}')
+        acc, alphas = train_eval_frs(data, R, seed=s, lambda_thresh=LAMBDA)
+        accs_frs.append(acc)
+        alphas_all.append(alphas)
+    print(f'  FRS-GCN:        {np.mean(accs_frs):.4f} ± {np.std(accs_frs):.4f}')
+    print(f'  Δ:              {np.mean(accs_frs) - np.mean(accs_std):+.4f}')
+    print(f'  学到的 alpha (下近似权重): {alphas_all[0]}')
