@@ -1,94 +1,16 @@
 import numpy as np
 import torch
-import torch.nn.functional as F
+import networkx as nx
 from torch_geometric.datasets import Planetoid, WikipediaNetwork
 from torch_geometric.utils import to_undirected, remove_self_loops
-from torch_geometric.nn import GCNConv
+from sklearn.metrics import mutual_info_score
 import time
 
 device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-print(f'Using device: {device}')
 
 # ============================================================
-# 量子行走结构指纹
-# 核心：U(t) = exp(-i L t)，返回概率 P_u(t) = |U_uu|^2
-# 用谱分解加速：U(t) = V diag(e^{-i λ_k t}) V^T
-# 则 U_uu = sum_k V_uk^2 e^{-i λ_k t}
-# |U_uu|^2 = |sum_k V_uk^2 cos(λ_k t) - i sum_k V_uk^2 sin(λ_k t)|^2
+# 加载数据
 # ============================================================
-def quantum_walk_fingerprint(edge_index, num_nodes, time_scales=[0.5, 1.0, 2.0, 4.0, 8.0]):
-    """用归一化拉普拉斯矩阵作哈密顿量，计算多尺度返回概率指纹"""
-    # 构建归一化拉普拉斯矩阵
-    row, col = edge_index.cpu().numpy()
-    A = torch.zeros(num_nodes, num_nodes)
-    A[row, col] = 1.0
-    A = (A + A.T).clamp(max=1.0)
-    deg = A.sum(1).clamp(min=1.0)
-    D_inv_sqrt = torch.diag(deg.pow(-0.5))
-    L_sym = torch.eye(num_nodes) - D_inv_sqrt @ A @ D_inv_sqrt
-    L_sym = (L_sym + L_sym.T) / 2
-
-    t0 = time.time()
-    # 谱分解：L_sym = V diag(λ) V^T
-    eigvals, eigvecs = torch.linalg.eigh(L_sym)
-    print(f'  特征分解耗时: {time.time()-t0:.1f}s')
-
-    V_sq = eigvecs ** 2  # (N, N)，V_uk^2
-    fingerprints = []
-    t0 = time.time()
-    for t in time_scales:
-        # sum_k V_uk^2 e^{-i λ_k t}
-        cos_part = V_sq @ torch.cos(eigvals * t)  # (N,)
-        sin_part = V_sq @ torch.sin(eigvals * t)  # (N,)
-        P = cos_part ** 2 + sin_part ** 2  # (N,) 返回概率
-        fingerprints.append(P)
-    print(f'  {len(time_scales)} 个时间尺度的指纹计算耗时: {time.time()-t0:.1f}s')
-
-    fp = torch.stack(fingerprints, dim=1)  # (N, K)
-    # 标准化
-    fp = (fp - fp.mean(0, keepdim=True)) / (fp.std(0, keepdim=True) + 1e-8)
-    return fp
-
-# ============================================================
-# GCN
-# ============================================================
-class GCN(torch.nn.Module):
-    def __init__(self, in_dim, hidden, out_dim, n_layers=2):
-        super().__init__()
-        self.convs = torch.nn.ModuleList()
-        self.convs.append(GCNConv(in_dim, hidden))
-        for _ in range(n_layers - 2):
-            self.convs.append(GCNConv(hidden, hidden))
-        self.convs.append(GCNConv(hidden, out_dim))
-    def forward(self, x, edge_index):
-        for i, conv in enumerate(self.convs):
-            x = conv(x, edge_index)
-            if i < len(self.convs) - 1:
-                x = F.relu(x)
-                x = F.dropout(x, p=0.5, training=self.training)
-        return x
-
-def train_eval(x, edge_index, y, masks, seed=0, epochs=200, lr=0.01):
-    torch.manual_seed(seed); np.random.seed(seed)
-    tm, vm, te = masks
-    model = GCN(x.shape[1], 64, int(y.max())+1).to(device)
-    opt = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=5e-4)
-    x, edge_index, y = x.to(device), edge_index.to(device), y.to(device)
-    best_val, best_test = 0, 0
-    for _ in range(epochs):
-        model.train(); opt.zero_grad()
-        out = model(x, edge_index)
-        loss = F.cross_entropy(out[tm], y[tm])
-        loss.backward(); opt.step()
-        model.eval()
-        with torch.no_grad():
-            out = model(x, edge_index)
-            val = (out[vm].argmax(1) == y[vm]).float().mean().item()
-            if val > best_val:
-                best_val = val
-                best_test = (out[te].argmax(1) == y[te]).float().mean().item()
-    return best_test
-
 def load_dataset(name):
     if name == 'Cora':
         data = Planetoid(root='/tmp/Cora', name='Cora')[0]
@@ -105,74 +27,133 @@ def load_dataset(name):
         data.test_mask = data.test_mask[:, 0]
     return data
 
-# ============================================================
-# 实验 1：真实图（Cora / Chameleon）
-# ============================================================
-SEEDS = [0, 1, 2]
+def to_nx(edge_index, num_nodes):
+    G = nx.Graph()
+    G.add_nodes_from(range(num_nodes))
+    row, col = edge_index.cpu().numpy()
+    G.add_edges_from(zip(row.tolist(), col.tolist()))
+    return G
 
+# ============================================================
+# 四种候选结构信号
+# ============================================================
+def signal_degree(G):
+    return np.array([G.degree(n) for n in G.nodes()], dtype=float)
+
+def signal_clustering(G):
+    cc = nx.clustering(G)
+    return np.array([cc[n] for n in G.nodes()], dtype=float)
+
+def signal_kcore(G):
+    kc = nx.core_number(G)
+    return np.array([kc[n] for n in G.nodes()], dtype=float)
+
+def signal_qwalk_fingerprint(edge_index, num_nodes, time_scales=[0.5, 1.0, 2.0, 4.0]):
+    """量子行走指纹（多尺度返回概率），返回每个节点的指纹向量"""
+    row, col = edge_index.cpu().numpy()
+    A = torch.zeros(num_nodes, num_nodes)
+    A[row, col] = 1.0
+    A = (A + A.T).clamp(max=1.0)
+    deg = A.sum(1).clamp(min=1.0)
+    D_inv_sqrt = torch.diag(deg.pow(-0.5))
+    L = torch.eye(num_nodes) - D_inv_sqrt @ A @ D_inv_sqrt
+    L = (L + L.T) / 2
+    eigvals, eigvecs = torch.linalg.eigh(L)
+    V_sq = eigvecs ** 2
+    fps = []
+    for t in time_scales:
+        cos_part = V_sq @ torch.cos(eigvals * t)
+        sin_part = V_sq @ torch.sin(eigvals * t)
+        fps.append(cos_part ** 2 + sin_part ** 2)
+    return torch.stack(fps, dim=1).numpy()  # (N, K)
+
+# ============================================================
+# 互信息估计：先离散化，再算 MI
+# ============================================================
+def discretize(signal, n_bins=10):
+    """把连续信号按分位数分成 n_bins 个桶"""
+    if signal.ndim == 1:
+        signal = signal.reshape(-1, 1)
+    discretized = np.zeros_like(signal, dtype=int)
+    for j in range(signal.shape[1]):
+        col = signal[:, j]
+        if np.std(col) < 1e-8:
+            discretized[:, j] = 0
+            continue
+        bins = np.quantile(col, np.linspace(0, 1, n_bins + 1))
+        bins = np.unique(bins)
+        if len(bins) < 2:
+            discretized[:, j] = 0
+        else:
+            discretized[:, j] = np.digitize(col, bins[1:-1])
+    return discretized
+
+def signal_label_mi(signal, labels, n_bins=10):
+    """离散化后计算信号与标签的互信息。
+    对多列信号，每列单独算 MI，取平均和最大值。"""
+    disc = discretize(signal, n_bins)
+    if disc.ndim == 1:
+        disc = disc.reshape(-1, 1)
+    mis = [mutual_info_score(disc[:, j], labels) for j in range(disc.shape[1])]
+    return np.mean(mis), np.max(mis), mis
+
+# ============================================================
+# 主实验
+# ============================================================
 for ds_name in ['Cora', 'Chameleon']:
     print(f'\n{"="*70}\n{ds_name}\n{"="*70}')
     data = load_dataset(ds_name)
-    n = data.num_nodes
-    masks = (data.train_mask, data.val_mask, data.test_mask)
-    print(f'  nodes={n}, edges={data.edge_index.shape[1]//2}, '
-          f'classes={int(data.y.max())+1}, feat_dim={data.x.shape[1]}')
+    y = data.y.numpy()
+    train_mask = data.train_mask.numpy()
+    G = to_nx(data.edge_index, data.num_nodes)
+    print(f'  nodes={data.num_nodes}, edges={data.num_edges}, '
+          f'classes={int(y.max())+1}, train_nodes={train_mask.sum()}')
 
+    # 只在训练节点上算 MI（避免用测试标签）
+    y_train = y[train_mask]
+
+    signals = {
+        'Degree': signal_degree(G)[train_mask],
+        'Clustering Coef': signal_clustering(G)[train_mask],
+        'k-Core': signal_kcore(G)[train_mask],
+    }
+
+    # 量子行走指纹：每个时间尺度单独算 MI
     print('  计算量子行走指纹...')
-    fp = quantum_walk_fingerprint(data.edge_index, n).cpu()
-    print(f'  指纹 shape: {fp.shape}, 均值范围: [{fp.min():.2f}, {fp.max():.2f}]')
+    t0 = time.time()
+    qw = signal_qwalk_fingerprint(data.edge_index, data.num_nodes)
+    print(f'  指纹计算耗时: {time.time()-t0:.1f}s')
+    qw_train = qw[train_mask]
+    signals['QW FP (多尺度)'] = qw_train
 
-    # 基线
-    accs_base = [train_eval(data.x, data.edge_index, data.y, masks, seed=s) for s in SEEDS]
-    print(f'\n  GCN baseline:        {np.mean(accs_base):.4f} ± {np.std(accs_base):.4f}')
+    # 计算每个信号的 MI
+    print(f'\n  {"Signal":>22} {"MI_mean":>10} {"MI_max":>10} {"MI_per_dim":>30}')
+    print('  ' + '-' * 78)
+    results = {}
+    for name, sig in signals.items():
+        if sig.ndim == 1:
+            sig = sig.reshape(-1, 1)
+        mi_mean, mi_max, mi_all = signal_label_mi(sig, y_train)
+        results[name] = (mi_mean, mi_max)
+        per_dim = ', '.join([f'{m:.4f}' for m in mi_all[:8]])
+        if len(mi_all) > 8:
+            per_dim += '...'
+        print(f'  {name:>22} {mi_mean:>10.4f} {mi_max:>10.4f}   [{per_dim}]')
 
-    # GCN + QW 指纹
-    x_aug = torch.cat([data.x, fp], dim=1)
-    accs_qw = [train_eval(x_aug, data.edge_index, data.y, masks, seed=s) for s in SEEDS]
-    print(f'  GCN + QWalk FP:      {np.mean(accs_qw):.4f} ± {np.std(accs_qw):.4f}  '
-          f'Δ={np.mean(accs_qw)-np.mean(accs_base):+.4f}')
+    # 对照：随机信号
+    np.random.seed(0)
+    random_sig = np.random.randn(train_mask.sum(), 5)
+    mi_mean_rand, mi_max_rand, _ = signal_label_mi(random_sig, y_train)
+    print(f'  {"Random (baseline)":>22} {mi_mean_rand:>10.4f} {mi_max_rand:>10.4f}')
 
-# ============================================================
-# 实验 2：合成图（K4 vs K_{3,3}）—— 验证机制
-# ============================================================
-print(f'\n{"="*70}\n合成图：K4 vs K_(3,3)\n{"="*70}')
-edges = []
-labels = []
-node_id = 0
-for _ in range(10):
-    for i in range(4):
-        for j in range(i+1, 4):
-            edges.append((node_id+i, node_id+j))
-    for i in range(4): labels.append(0)
-    node_id += 4
-for _ in range(10):
-    for i in range(3):
-        for j in range(3):
-            edges.append((node_id+i, node_id+3+j))
-    for i in range(6): labels.append(1)
-    node_id += 6
+    # 对照：原始特征的前几个维度的 MI（作为“强信号”参考）
+    x_train = data.x[train_mask].numpy()
+    mi_mean_x, mi_max_x, _ = signal_label_mi(x_train, y_train)
+    print(f'  {"Original Features":>22} {mi_mean_x:>10.4f} {mi_max_x:>10.4f}  (参考上限)')
 
-n_syn = len(labels)
-ei = torch.tensor(edges, dtype=torch.long).t().contiguous()
-ei = torch.cat([ei, ei.flip(0)], dim=1)
-y_syn = torch.tensor(labels)
-x_syn = torch.ones(n_syn, 1)
-
-print(f'  nodes={n_syn}, classes=2')
-print('  计算量子行走指纹...')
-fp_syn = quantum_walk_fingerprint(ei, n_syn, time_scales=[0.5, 1.0, 2.0, 4.0]).cpu()
-print(f'  K4 节点指纹均值:     {fp_syn[y_syn==0].mean(0).numpy().round(3)}')
-print(f'  K_(3,3) 节点指纹均值: {fp_syn[y_syn==1].mean(0).numpy().round(3)}')
-
-n_train = n_syn // 2
-perm = torch.randperm(n_syn)
-tm = torch.zeros(n_syn, dtype=torch.bool); tm[perm[:n_train]] = True
-vm = torch.zeros(n_syn, dtype=torch.bool); vm[perm[:n_train//4]] = True
-te = torch.zeros(n_syn, dtype=torch.bool); te[perm[n_train:]] = True
-masks_syn = (tm, vm, te)
-
-accs_syn_base = [train_eval(x_syn, ei, y_syn, masks_syn, seed=s) for s in SEEDS]
-accs_syn_qw = [train_eval(torch.cat([x_syn, fp_syn], 1), ei, y_syn, masks_syn, seed=s) for s in SEEDS]
-print(f'\n  GCN baseline:   {np.mean(accs_syn_base):.4f}')
-print(f'  GCN + QWalk FP: {np.mean(accs_syn_qw):.4f}  '
-      f'Δ={np.mean(accs_syn_qw)-np.mean(accs_syn_base):+.4f}')
+    # 排序
+    print(f'\n  信号按 MI_mean 排序:')
+    sorted_results = sorted(results.items(), key=lambda kv: -kv[1][0])
+    for name, (mi_m, mi_x) in sorted_results:
+        print(f'    {name:>22}: MI_mean={mi_m:.4f}, MI_max={mi_x:.4f}')
+    print(f'    {"(random)":>22}: MI_mean={mi_mean_rand:.4f}')
