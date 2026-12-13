@@ -11,10 +11,9 @@ device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 print(f'Using device: {device}')
 
 # ============================================================
-# 有效秩：奇异值谱归一化熵的指数
+# 有效秩
 # ============================================================
 def effective_rank(H):
-    """H: (n, d) 表示矩阵。返回有效秩（连续值）。"""
     if H.shape[0] < 2:
         return float('nan')
     H = H - H.mean(dim=0, keepdim=True)
@@ -30,7 +29,6 @@ def effective_rank(H):
     return float(torch.exp(entropy).item())
 
 def within_class_effective_rank(H, y, num_classes):
-    """对每个类别，计算其类内有效秩（先减去类均值，再算ER）"""
     results = {}
     for c in range(num_classes):
         mask = (y == c)
@@ -84,13 +82,15 @@ def load_dataset(name):
     return data
 
 # ============================================================
-# 训练 + 逐层诊断
+# 训练 + 诊断
 # ============================================================
 def train_and_diagnose(data, n_layers, seed=0, epochs=200):
     torch.manual_seed(seed); np.random.seed(seed)
     num_classes = int(data.y.max()) + 1
     model = GCN(data.x.shape[1], 64, num_classes, n_layers).to(device)
-    opt = torch.optim.Adam(model.parameters(), lr=0.01, weight_decay=5e-4)
+    # 深层用更小的学习率，避免梯度爆炸
+    lr = 0.01 if n_layers <= 8 else 0.005
+    opt = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=5e-4)
 
     for _ in range(epochs):
         model.train(); opt.zero_grad()
@@ -124,6 +124,7 @@ def train_and_diagnose(data, n_layers, seed=0, epochs=200):
 # 主实验
 # ============================================================
 SEEDS = [0, 1, 2]
+DEPTHS = [2, 4, 8, 16, 32]
 
 for ds_name in ['Cora', 'Chameleon']:
     print(f'\n{"="*70}\n{ds_name}\n{"="*70}')
@@ -131,7 +132,7 @@ for ds_name in ['Cora', 'Chameleon']:
     num_classes = int(data.y.max()) + 1
     print(f'  nodes={data.num_nodes}, edges={data.num_edges}, classes={num_classes}')
 
-    for n_layers in [2, 4, 8]:
+    for n_layers in DEPTHS:
         print(f'\n  --- {n_layers} 层 GCN ---')
         all_results = []
         accs = []
@@ -152,49 +153,49 @@ for ds_name in ['Cora', 'Chameleon']:
             print(f'  {l:>6} {g:>10.2f} {wm:>12.2f} {wmin:>11.2f} {wmax:>11.2f}')
 
 # ============================================================
-# 画图：4 层 GCN 的 GlobalER vs Within-class ER
+# 画图：每个深度一张，GlobalER vs Within_min
 # ============================================================
-print(f'\n{"="*70}\n画图：4 层 GCN\n{"="*70}')
-fig, axes = plt.subplots(1, 2, figsize=(14, 5))
+fig, axes = plt.subplots(len(DEPTHS), 2, figsize=(14, 4 * len(DEPTHS)))
 
-for ax_idx, ds_name in enumerate(['Cora', 'Chameleon']):
+for ds_idx, ds_name in enumerate(['Cora', 'Chameleon']):
     data = load_dataset(ds_name)
     num_classes = int(data.y.max()) + 1
 
-    all_results = []
-    for s in SEEDS:
-        res, _ = train_and_diagnose(data, 4, seed=s)
-        all_results.append(res)
+    for d_idx, n_layers in enumerate(DEPTHS):
+        all_results = []
+        for s in SEEDS:
+            res, _ = train_and_diagnose(data, n_layers, seed=s)
+            all_results.append(res)
 
-    layers = list(range(len(all_results[0])))
-    global_curve = [np.mean([r[l]['global_er'] for r in all_results]) for l in layers]
-    within_mean_curve = [np.mean([r[l]['within_mean'] for r in all_results]) for l in layers]
-    within_min_curve = [np.mean([r[l]['within_min'] for r in all_results]) for l in layers]
+        layers = list(range(len(all_results[0])))
+        global_curve = [np.mean([r[l]['global_er'] for r in all_results]) for l in layers]
+        within_min_curve = [np.mean([r[l]['within_min'] for r in all_results]) for l in layers]
+        within_mean_curve = [np.mean([r[l]['within_mean'] for r in all_results]) for l in layers]
 
-    ax = axes[ax_idx]
-    ax.plot(layers, global_curve, 'b-o', label='Global ER', markersize=8)
-    ax.plot(layers, within_mean_curve, 'g-s', label='Within-Class ER (mean)', markersize=8)
-    ax.plot(layers, within_min_curve, 'r-^', label='Within-Class ER (worst class)', markersize=8)
-    ax.set_xlabel('Layer')
-    ax.set_ylabel('Effective Rank')
-    ax.set_title(f'{ds_name} (4-layer GCN)')
-    ax.legend()
-    ax.grid(alpha=0.3)
+        ax = axes[d_idx, ds_idx]
+        ax.plot(layers, global_curve, 'b-o', label='Global ER', markersize=5)
+        ax.plot(layers, within_mean_curve, 'g-s', label='Within-class ER (mean)', markersize=5)
+        ax.plot(layers, within_min_curve, 'r-^', label='Within-class ER (min)', markersize=5)
+        ax.set_xlabel('Layer')
+        ax.set_ylabel('Effective Rank')
+        ax.set_title(f'{ds_name}, {n_layers} layers')
+        ax.legend(fontsize=7)
+        ax.grid(alpha=0.3)
 
 plt.tight_layout()
-plt.savefig('/tmp/within_class_er.png', dpi=150)
+plt.savefig('/tmp/within_class_er_deep.png', dpi=120)
 plt.show()
-print('图已保存到 /tmp/within_class_er.png')
+print('\n图已保存到 /tmp/within_class_er_deep.png')
 
 # ============================================================
-# 打印每个类别在每一层的有效秩（4 层，seed 0）
+# 打印最深层（32 层）的逐类别有效秩
 # ============================================================
-print(f'\n{"="*70}\n各类别有效秩逐层变化（4 层，seed 0）\n{"="*70}')
+print(f'\n{"="*70}\n32 层时各类别有效秩（seed 0）\n{"="*70}')
 for ds_name in ['Cora', 'Chameleon']:
     data = load_dataset(ds_name)
     num_classes = int(data.y.max()) + 1
-    res, _ = train_and_diagnose(data, 4, seed=0)
-    print(f'\n  {ds_name}:')
+    res, acc = train_and_diagnose(data, 32, seed=0)
+    print(f'\n  {ds_name} (test acc = {acc:.4f}):')
     header = f'  {"Layer":>6}' + ''.join([f'{"Class "+str(c):>10}' for c in range(num_classes)])
     print(header)
     print('  ' + '-' * len(header))
