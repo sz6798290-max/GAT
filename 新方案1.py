@@ -1,9 +1,14 @@
 
 # ============================================================
 # Neighbor Conflict Diagnostic Experiment for GAT
-# Fixed Version: GPU training + CPU diagnostics
 # Datasets: Cora / CiteSeer / PubMed
 # Seeds: 25, 66, 147
+#
+# Purpose:
+# 1. Measure disagreement among neighbor predictions.
+# 2. Measure disagreement between center and neighbor predictions.
+# 3. Test whether neighbor probability fusion helps or hurts.
+#
 # ============================================================
 
 import os
@@ -23,6 +28,7 @@ from scipy.stats import spearmanr
 from torch_geometric.datasets import Planetoid
 from torch_geometric.nn import GATConv
 from torch_geometric.utils import to_undirected, remove_self_loops
+
 
 # ============================================================
 # 1. Configuration
@@ -52,7 +58,6 @@ print("NEIGHBOR CONFLICT DIAGNOSTIC EXPERIMENT")
 print("Device:", DEVICE)
 print("Datasets:", DATASETS)
 print("Seeds:", SEEDS)
-print("Diagnostics device: CPU")
 print("=" * 70)
 
 
@@ -70,7 +75,7 @@ def set_seed(seed):
 
 
 # ============================================================
-# 3. GAT model
+# 3. GAT Model
 # ============================================================
 
 class GAT(torch.nn.Module):
@@ -116,8 +121,7 @@ class GAT(torch.nn.Module):
 
 
 # ============================================================
-# 4. Entropy and JS divergence
-# All functions below operate on CPU tensors.
+# 4. Entropy and JS Divergence
 # ============================================================
 
 def entropy(prob):
@@ -126,10 +130,11 @@ def entropy(prob):
 
 
 def normalized_entropy(prob):
+
     num_classes = prob.size(-1)
 
     if num_classes <= 1:
-        return torch.zeros(prob.size(0), dtype=torch.float32)
+        return torch.zeros(prob.size(0), device=prob.device)
 
     return entropy(prob) / np.log(num_classes)
 
@@ -151,16 +156,15 @@ def js_divergence(p, q):
 
 
 # ============================================================
-# 5. Calculate neighborhood prediction statistics
-# CPU implementation to avoid CUDA indexing errors.
+# 5. Neighborhood Prediction Statistics
+#    All diagnostic calculations are performed on CPU.
 # ============================================================
 
 @torch.no_grad()
 def calculate_neighbor_statistics(prob, edge_index):
 
-    # Explicitly ensure CPU tensors.
-    prob = prob.detach().cpu().float()
-    edge_index = edge_index.detach().cpu().long()
+    prob = prob.detach().cpu()
+    edge_index = edge_index.detach().cpu()
 
     num_nodes = prob.size(0)
     num_classes = prob.size(1)
@@ -168,20 +172,9 @@ def calculate_neighbor_statistics(prob, edge_index):
     src = edge_index[0]
     dst = edge_index[1]
 
-    # Check edge indices before aggregation.
-    if edge_index.numel() > 0:
-        if edge_index.min().item() < 0:
-            raise ValueError("Negative node index detected in edge_index.")
-
-        if edge_index.max().item() >= num_nodes:
-            raise ValueError(
-                f"Edge index out of range: max index "
-                f"{edge_index.max().item()}, num_nodes {num_nodes}"
-            )
-
     neighbor_prob_sum = torch.zeros(
         (num_nodes, num_classes),
-        dtype=torch.float32
+        dtype=prob.dtype
     )
 
     neighbor_prob_sum.index_add_(
@@ -190,15 +183,12 @@ def calculate_neighbor_statistics(prob, edge_index):
         prob[src]
     )
 
-    degree = torch.zeros(
-        num_nodes,
-        dtype=torch.float32
-    )
+    degree = torch.zeros(num_nodes)
 
     degree.index_add_(
         0,
         dst,
-        torch.ones(dst.size(0), dtype=torch.float32)
+        torch.ones(dst.size(0))
     )
 
     safe_degree = degree.clamp(min=1.0)
@@ -207,13 +197,11 @@ def calculate_neighbor_statistics(prob, edge_index):
         neighbor_prob_sum / safe_degree.unsqueeze(-1)
     )
 
-    # 1. Average prediction entropy among neighbors.
+    # 1. Node entropy
     node_entropy = normalized_entropy(prob)
 
-    neighbor_entropy_sum = torch.zeros(
-        num_nodes,
-        dtype=torch.float32
-    )
+    # 2. Mean neighbor entropy
+    neighbor_entropy_sum = torch.zeros(num_nodes)
 
     neighbor_entropy_sum.index_add_(
         0,
@@ -225,7 +213,7 @@ def calculate_neighbor_statistics(prob, edge_index):
         neighbor_entropy_sum / safe_degree
     )
 
-    # 2. Generalized Jensen-Shannon divergence among neighbors.
+    # 3. Generalized JS disagreement among neighbors
     neighbor_mean_entropy = normalized_entropy(
         neighbor_mean_prob
     )
@@ -234,7 +222,7 @@ def calculate_neighbor_statistics(prob, edge_index):
         neighbor_mean_entropy - mean_neighbor_entropy
     ).clamp(min=0.0, max=1.0)
 
-    # 3. Disagreement between center and average neighbor prediction.
+    # 4. Center-neighbor JS divergence
     center_neighbor_js = js_divergence(
         prob,
         neighbor_mean_prob
@@ -256,9 +244,7 @@ def calculate_neighbor_statistics(prob, edge_index):
 
 
 # ============================================================
-# 6. Train one GAT
-# GPU is used only for model training and inference.
-# Outputs are transferred to CPU before further processing.
+# 6. Train One GAT
 # ============================================================
 
 def train_gat(data, seed):
@@ -328,14 +314,13 @@ def train_gat(data, seed):
             patience_counter = 0
 
         else:
-
             patience_counter += 1
 
         if patience_counter >= PATIENCE:
             break
 
     if best_state is None:
-        raise RuntimeError("Training failed: no valid model checkpoint.")
+        raise RuntimeError("GAT training failed: no valid model state.")
 
     model.load_state_dict(best_state)
     model.eval()
@@ -351,18 +336,18 @@ def train_gat(data, seed):
             pred[test_mask] == y[test_mask]
         ).float().mean().item()
 
-    # Transfer all outputs to CPU immediately.
+    # Return CPU tensors for all subsequent diagnostics.
     return {
-        "prob": prob.detach().cpu().float(),
-        "pred": pred.detach().cpu().long(),
+        "model": model,
+        "prob": prob.detach().cpu(),
+        "pred": pred.detach().cpu(),
         "test_acc": test_acc,
         "best_epoch": best_epoch
     }
 
 
 # ============================================================
-# 7. Evaluate probability fusion
-# CPU implementation.
+# 7. Evaluate Probability Fusion
 # ============================================================
 
 def evaluate_fusion(
@@ -371,10 +356,6 @@ def evaluate_fusion(
     true_labels,
     lambdas
 ):
-
-    center_prob = center_prob.cpu()
-    neighbor_prob = neighbor_prob.cpu()
-    true_labels = true_labels.cpu()
 
     center_pred = center_prob.argmax(dim=1)
 
@@ -414,14 +395,21 @@ def evaluate_fusion(
         )
 
         results.append({
+
             "lambda": lam,
+
             "fusion_accuracy": fused_correct.float().mean().item(),
+
             "center_accuracy": center_correct.float().mean().item(),
+
             "improved_count": int(improved.sum().item()),
+
             "harmed_count": int(harmed.sum().item()),
+
             "unchanged_correct_count": int(
                 unchanged_correct.sum().item()
             ),
+
             "unchanged_wrong_count": int(
                 unchanged_wrong.sum().item()
             )
@@ -431,30 +419,30 @@ def evaluate_fusion(
 
 
 # ============================================================
-# 8. Safe Spearman correlation
+# 8. Safe Spearman Correlation
 # ============================================================
 
 def safe_spearman(a, b):
 
-    a = np.asarray(a, dtype=np.float64)
-    b = np.asarray(b, dtype=np.float64)
+    a = np.asarray(a)
+    b = np.asarray(b)
 
     if len(a) < 3:
         return np.nan, np.nan
 
+    if len(a) != len(b):
+        raise ValueError("Spearman inputs have different lengths.")
+
     if np.std(a) == 0 or np.std(b) == 0:
         return np.nan, np.nan
 
-    rho, p = spearmanr(a, b)
+    rho, p_value = spearmanr(a, b)
 
-    if not np.isfinite(rho):
-        return np.nan, np.nan
-
-    return float(rho), float(p)
+    return float(rho), float(p_value)
 
 
 # ============================================================
-# 9. Main experiment
+# 9. Main Experiment
 # ============================================================
 
 node_records = []
@@ -478,34 +466,17 @@ for dataset_name in DATASETS:
 
     # Make graph undirected and remove self-loops.
     edge_index = to_undirected(data.edge_index)
+
     edge_index, _ = remove_self_loops(edge_index)
 
-    data.edge_index = edge_index.contiguous()
-
-    num_nodes = data.num_nodes
-
-    # Basic data validation.
-    assert data.x.size(0) == num_nodes
-    assert data.y.size(0) == num_nodes
-
-    assert data.edge_index.min().item() >= 0
-    assert data.edge_index.max().item() < num_nodes
-
-    assert data.train_mask.numel() == num_nodes
-    assert data.val_mask.numel() == num_nodes
-    assert data.test_mask.numel() == num_nodes
+    data.edge_index = edge_index
 
     print(
-        "Nodes:", num_nodes,
+        "Nodes:", data.num_nodes,
         "| Features:", data.num_features,
         "| Classes:", dataset.num_classes,
-        "| Undirected edges:", data.edge_index.size(1) // 2
+        "| Edges:", data.edge_index.size(1) // 2
     )
-
-    # Keep diagnostic data on CPU.
-    cpu_edge_index = data.edge_index.cpu().long()
-    cpu_y = data.y.cpu().long()
-    cpu_test_mask = data.test_mask.cpu().bool()
 
     for seed in SEEDS:
 
@@ -513,84 +484,114 @@ for dataset_name in DATASETS:
 
         result = train_gat(data, seed)
 
-        # Everything from this point is CPU-based.
-        prob = result["prob"].cpu()
-        pred = result["pred"].cpu()
+        # All tensors below are on CPU.
+        prob = result["prob"]
+        pred = result["pred"]
 
-        test_indices = torch.where(cpu_test_mask)[0]
+        y = data.y.cpu()
+        test_mask = data.test_mask.cpu()
 
-        test_prob = prob[test_indices]
-        test_pred = pred[test_indices]
-        test_y = cpu_y[test_indices]
+        test_indices = torch.where(test_mask)[0]
 
-        own_correct = test_pred == test_y
-        own_error = (~own_correct).float()
+        test_prob = prob[test_mask]
+        test_pred = pred[test_mask]
+        test_y = y[test_mask]
 
-        # Neighbor statistics are calculated on CPU.
-        stats = calculate_neighbor_statistics(
-            prob,
-            cpu_edge_index
+        own_correct = (
+            test_pred == test_y
         )
 
-        neighbor_prob = stats["neighbor_mean_prob"][test_indices]
-        valid_neighbor = stats["valid_neighbor"][test_indices]
+        own_error = (
+            ~own_correct
+        ).float()
+
+        # Neighborhood statistics.
+        stats = calculate_neighbor_statistics(
+            prob,
+            data.edge_index
+        )
+
+        neighbor_prob = (
+            stats["neighbor_mean_prob"][test_mask]
+        )
+
+        valid_neighbor = (
+            stats["valid_neighbor"][test_mask]
+        )
 
         neighbor_pred = neighbor_prob.argmax(dim=1)
-        neighbor_correct = neighbor_pred == test_y
 
+        neighbor_correct = (
+            neighbor_pred == test_y
+        )
+
+        # Select test nodes with at least one neighbor.
         valid_indices = torch.where(valid_neighbor)[0]
 
         if len(valid_indices) == 0:
             print("No valid test nodes with neighbors.")
             continue
 
+        # Extract test-node statistics.
         test_entropy = normalized_entropy(test_prob)
 
         test_neighbor_entropy = (
-            stats["mean_neighbor_entropy"][test_indices]
+            stats["mean_neighbor_entropy"][test_mask]
         )
 
         test_disagreement = (
-            stats["neighbor_disagreement"][test_indices]
+            stats["neighbor_disagreement"][test_mask]
         )
 
         test_center_neighbor_js = (
-            stats["center_neighbor_js"][test_indices]
+            stats["center_neighbor_js"][test_mask]
         )
 
-        test_degree = stats["degree"][test_indices]
+        test_degree = (
+            stats["degree"][test_mask]
+        )
 
+        # Only evaluate nodes with neighbors.
         idx = valid_indices
 
         e = own_error[idx]
         d = test_disagreement[idx]
         cjs = test_center_neighbor_js[idx]
+
+        # IMPORTANT FIX:
+        # ent and nent are indexed only once here.
         ent = test_entropy[idx]
         nent = test_neighbor_entropy[idx]
 
         # Correlations with node classification errors.
-        seed_correlations = {}
+        correlation_features = [
 
-        for feature_name, values in [
             ("neighbor_disagreement", d),
+
             ("center_neighbor_js", cjs),
-            ("center_entropy", ent[idx]),
+
+            # FIXED: use ent directly, NOT ent[idx].
+            ("center_entropy", ent),
+
             ("mean_neighbor_entropy", nent)
-        ]:
+        ]
+
+        for feature_name, values in correlation_features:
 
             rho, p_value = safe_spearman(
                 values.numpy(),
                 e.numpy()
             )
 
-            seed_correlations[feature_name] = rho
-
             correlation_records.append({
+
                 "dataset": dataset_name,
                 "seed": seed,
                 "feature": feature_name,
+
                 "spearman_rho": rho,
                 "p_value": p_value,
+
                 "sample_size": len(idx)
             })
 
@@ -603,8 +604,11 @@ for dataset_name in DATASETS:
                 "seed": seed,
                 "node_id": int(global_i),
 
-                "true_label": int(cpu_y[global_i].item()),
-                "predicted_label": int(pred[global_i].item()),
+                "true_label": int(y[global_i].item()),
+
+                "predicted_label": int(
+                    pred[global_i].item()
+                ),
 
                 "own_correct": int(
                     own_correct[local_i].item()
@@ -654,6 +658,7 @@ for dataset_name in DATASETS:
         )
 
         quartile_df = pd.DataFrame({
+
             "group": quartile,
             "error": error_np
         })
@@ -667,6 +672,7 @@ for dataset_name in DATASETS:
 
                 "dataset": dataset_name,
                 "seed": seed,
+
                 "disagreement_group": str(group_name),
 
                 "mean_error_rate": (
@@ -688,6 +694,7 @@ for dataset_name in DATASETS:
         for item in fusion_results:
 
             fusion_records.append({
+
                 "dataset": dataset_name,
                 "seed": seed,
                 **item
@@ -700,23 +707,29 @@ for dataset_name in DATASETS:
             "seed": seed,
 
             "test_accuracy": result["test_acc"],
+
             "best_epoch": result["best_epoch"],
 
-            "test_nodes": int(cpu_test_mask.sum().item()),
+            "test_nodes": int(test_mask.sum().item()),
+
             "valid_test_nodes": len(idx)
         })
 
         print("Best epoch:", result["best_epoch"])
-        print("Test accuracy:", round(result["test_acc"], 4))
+
+        print(
+            "Test accuracy:",
+            round(result["test_acc"], 4)
+        )
 
         print(
             "Neighbor disagreement/error correlation:",
-            seed_correlations["neighbor_disagreement"]
+            correlation_records[-4]["spearman_rho"]
         )
 
         print(
             "Center-neighbor JS/error correlation:",
-            seed_correlations["center_neighbor_js"]
+            correlation_records[-3]["spearman_rho"]
         )
 
         print("Fusion results:")
@@ -734,20 +747,25 @@ for dataset_name in DATASETS:
 
 
 # ============================================================
-# 10. Save results
+# 10. Save Results
 # ============================================================
 
 node_df = pd.DataFrame(node_records)
 corr_df = pd.DataFrame(correlation_records)
-quartile_df = pd.DataFrame(quartile_records)
+quartile_result_df = pd.DataFrame(quartile_records)
 fusion_df = pd.DataFrame(fusion_records)
 accuracy_df = pd.DataFrame(accuracy_records)
 
 files_to_save = {
+
     "node_level_results.csv": node_df,
+
     "correlation_results.csv": corr_df,
-    "disagreement_quartile_results.csv": quartile_df,
+
+    "disagreement_quartile_results.csv": quartile_result_df,
+
     "fusion_results.csv": fusion_df,
+
     "gat_accuracy_results.csv": accuracy_df
 }
 
@@ -768,53 +786,49 @@ for filename, df in files_to_save.items():
 
 
 # ============================================================
-# 11. Summary tables
+# 11. Summary Tables
 # ============================================================
 
 print("\n" + "=" * 70)
 print("FINAL SUMMARY")
 print("=" * 70)
 
-if not accuracy_df.empty:
+print("\nGAT accuracy:")
 
-    print("\nGAT accuracy:")
-    print(
-        accuracy_df.groupby("dataset")["test_accuracy"]
-        .agg(["mean", "std"])
-    )
+print(
+    accuracy_df.groupby("dataset")["test_accuracy"]
+    .agg(["mean", "std"])
+)
 
-if not corr_df.empty:
+print("\nCorrelation results:")
 
-    print("\nCorrelation results:")
-    print(
-        corr_df.groupby(
-            ["dataset", "feature"]
-        )["spearman_rho"].agg(["mean", "std"])
-    )
+print(
+    corr_df.groupby(
+        ["dataset", "feature"]
+    )["spearman_rho"].agg(["mean", "std"])
+)
 
-if not quartile_df.empty:
+print("\nDisagreement quartiles:")
 
-    print("\nDisagreement quartiles:")
-    print(
-        quartile_df.groupby(
-            ["dataset", "disagreement_group"],
-            observed=False
-        )["mean_error_rate"].mean()
-    )
+print(
+    quartile_result_df.groupby(
+        ["dataset", "disagreement_group"],
+        observed=False
+    )["mean_error_rate"].mean()
+)
 
-if not fusion_df.empty:
+print("\nFusion results:")
 
-    print("\nFusion results:")
-    print(
-        fusion_df.groupby(
-            ["dataset", "lambda"]
-        )[[
-            "center_accuracy",
-            "fusion_accuracy",
-            "improved_count",
-            "harmed_count"
-        ]].mean()
-    )
+print(
+    fusion_df.groupby(
+        ["dataset", "lambda"]
+    )[[
+        "center_accuracy",
+        "fusion_accuracy",
+        "improved_count",
+        "harmed_count"
+    ]].mean()
+)
 
 
 # ============================================================
@@ -844,6 +858,7 @@ with zipfile.ZipFile(
             arcname=filename
         )
 
+
 print("\n" + "=" * 70)
 print("EXPERIMENT COMPLETED")
 print("=" * 70)
@@ -851,8 +866,7 @@ print("=" * 70)
 print("Result directory:", OUTPUT_DIR)
 print("ZIP file:", zip_path)
 
-# Colab download
+print("\nDownloading result ZIP...")
+
 from google.colab import files
 files.download(zip_path)
-
-
