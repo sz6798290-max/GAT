@@ -1,140 +1,139 @@
 
 # ============================================================
-# CS-GAT 前期诊断实验（修正版）
+# CS-GAT 第二轮诊断实验
 # 数据集：Cora / CiteSeer / PubMed
-# 模型：标准 GAT
-# 曲率：Forman-Ricci
-# 随机种子：25 / 66 / 147
+# Seeds：25 / 66 / 147
+#
+# 目的：
+# 1. 修正测试节点错误率统计
+# 2. 分析 Forman-Ricci 曲率、预测熵、JS 散度
+# 3. 使用多变量逻辑回归检验三个指标的独立关联
+# 4. 保存完整 CSV 结果
 # ============================================================
 
 import os
 import random
 import warnings
-warnings.filterwarnings("ignore")
-
 import numpy as np
 import pandas as pd
 import torch
 import torch.nn.functional as F
+import matplotlib.pyplot as plt
 
 from scipy.stats import spearmanr
+from sklearn.preprocessing import StandardScaler
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import roc_auc_score
 from torch_geometric.datasets import Planetoid
 from torch_geometric.nn import GATConv
+from torch_geometric.utils import to_undirected, remove_self_loops
 
+warnings.filterwarnings("ignore")
 
-# ============================================================
-# 1. 实验配置
-# ============================================================
-
-print("=" * 75)
-print("CS-GAT Diagnostic Experiment")
-print("=" * 75)
-
-DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-
-SEEDS = [25, 66, 147]
-DATASETS = ["Cora", "CiteSeer", "PubMed"]
+# -------------------- 参数设置 --------------------
 
 ROOT = "/content/CS_GAT_data"
-
-EPOCHS = 200
-PATIENCE = 50
-
-LR = 0.005
-WEIGHT_DECAY = 0.0005
+DATASETS = ["Cora", "CiteSeer", "PubMed"]
+SEEDS = [25, 66, 147]
 
 HIDDEN = 8
 HEADS = 8
 DROPOUT = 0.6
+LR = 0.005
+WEIGHT_DECAY = 0.0005
+MAX_EPOCHS = 500
+PATIENCE = 100
 
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+os.makedirs(ROOT, exist_ok=True)
+
+print("=" * 70)
+print("CS-GAT SECOND ROUND DIAGNOSTIC EXPERIMENT")
 print("Device:", DEVICE)
-print("Datasets:", DATASETS)
-print("Seeds:", SEEDS)
+print("=" * 70)
 
+
+# -------------------- 随机种子 --------------------
 
 def set_seed(seed):
-
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
-
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
 
 
-# ============================================================
-# 2. 标准 GAT
-# ============================================================
+# -------------------- GAT 模型 --------------------
 
 class GAT(torch.nn.Module):
-
-    def __init__(
-        self,
-        in_channels,
-        hidden_channels,
-        out_channels,
-        heads=8,
-        dropout=0.6
-    ):
-
+    def __init__(self, in_channels, hidden_channels, out_channels):
         super().__init__()
-
-        self.dropout = dropout
 
         self.conv1 = GATConv(
             in_channels,
             hidden_channels,
-            heads=heads,
-            dropout=dropout
+            heads=HEADS,
+            dropout=DROPOUT,
+            concat=True
         )
 
         self.conv2 = GATConv(
-            hidden_channels * heads,
+            hidden_channels * HEADS,
             out_channels,
             heads=1,
             concat=False,
-            dropout=dropout
+            dropout=DROPOUT
         )
 
     def forward(self, x, edge_index):
-
-        x = F.dropout(
-            x,
-            p=self.dropout,
-            training=self.training
-        )
-
+        x = F.dropout(x, p=DROPOUT, training=self.training)
         x = self.conv1(x, edge_index)
-
         x = F.elu(x)
 
-        x = F.dropout(
-            x,
-            p=self.dropout,
-            training=self.training
-        )
-
+        x = F.dropout(x, p=DROPOUT, training=self.training)
         x = self.conv2(x, edge_index)
 
         return x
 
 
-# ============================================================
-# 3. 训练 GAT
-# 修复：类别数从 dataset.num_classes 传入
-# ============================================================
+# -------------------- 加载数据集 --------------------
 
-def train_gat(data, seed, num_classes):
+def load_dataset(name):
+    dataset = Planetoid(
+        root=os.path.join(ROOT, name),
+        name=name
+    )
 
+    data = dataset[0]
+
+    edge_index = to_undirected(
+        data.edge_index,
+        num_nodes=data.num_nodes
+    )
+
+    edge_index, _ = remove_self_loops(edge_index)
+    data.edge_index = edge_index
+
+    return dataset, data
+
+
+# -------------------- 训练 GAT --------------------
+
+def train_gat(data, seed):
     set_seed(seed)
 
     model = GAT(
-        in_channels=data.num_features,
-        hidden_channels=HIDDEN,
-        out_channels=num_classes,
-        heads=HEADS,
-        dropout=DROPOUT
+        data.num_features,
+        HIDDEN,
+        int(data.y.max().item()) + 1
     ).to(DEVICE)
+
+    x = data.x.to(DEVICE)
+    y = data.y.to(DEVICE)
+    edge_index = data.edge_index.to(DEVICE)
+
+    train_mask = data.train_mask.to(DEVICE)
+    val_mask = data.val_mask.to(DEVICE)
 
     optimizer = torch.optim.Adam(
         model.parameters(),
@@ -142,619 +141,634 @@ def train_gat(data, seed, num_classes):
         weight_decay=WEIGHT_DECAY
     )
 
-    data = data.to(DEVICE)
-
-    best_val = -1
+    best_val_loss = float("inf")
     best_state = None
-    patience_count = 0
     best_epoch = 0
+    wait = 0
 
-    for epoch in range(1, EPOCHS + 1):
+    for epoch in range(1, MAX_EPOCHS + 1):
 
         model.train()
-
         optimizer.zero_grad()
 
-        logits = model(data.x, data.edge_index)
-
+        logits = model(x, edge_index)
         loss = F.cross_entropy(
-            logits[data.train_mask],
-            data.y[data.train_mask]
+            logits[train_mask],
+            y[train_mask]
         )
 
         loss.backward()
-
         optimizer.step()
 
         model.eval()
 
         with torch.no_grad():
+            val_logits = model(x, edge_index)
+            val_loss = F.cross_entropy(
+                val_logits[val_mask],
+                y[val_mask]
+            ).item()
 
-            logits = model(data.x, data.edge_index)
-
-            pred = logits.argmax(dim=1)
-
-            val_acc = (
-                pred[data.val_mask] ==
-                data.y[data.val_mask]
-            ).float().mean().item()
-
-        if val_acc > best_val:
-
-            best_val = val_acc
-            best_epoch = epoch
-
+        if val_loss < best_val_loss:
+            best_val_loss = val_loss
             best_state = {
                 k: v.detach().cpu().clone()
                 for k, v in model.state_dict().items()
             }
-
-            patience_count = 0
-
+            best_epoch = epoch
+            wait = 0
         else:
+            wait += 1
 
-            patience_count += 1
-
-        if patience_count >= PATIENCE:
+        if wait >= PATIENCE:
             break
 
     model.load_state_dict(best_state)
-
-    model.to(DEVICE)
     model.eval()
 
     with torch.no_grad():
+        logits = model(x, edge_index)
+        probabilities = F.softmax(logits, dim=1).cpu().numpy()
+        predictions = logits.argmax(dim=1).cpu().numpy()
 
-        logits = model(data.x, data.edge_index)
+    labels = data.y.cpu().numpy()
+    test_mask = data.test_mask.cpu().numpy().astype(bool)
 
-        probabilities = F.softmax(logits, dim=1)
-
-        predictions = probabilities.argmax(dim=1)
-
-        test_acc = (
-            predictions[data.test_mask] ==
-            data.y[data.test_mask]
-        ).float().mean().item()
-
-    return (
-        probabilities.cpu().numpy(),
-        predictions.cpu().numpy(),
-        data.y.cpu().numpy(),
-        data.edge_index.cpu().numpy(),
-        data.test_mask.cpu().numpy(),
-        test_acc,
-        best_epoch
+    accuracy = np.mean(
+        predictions[test_mask] == labels[test_mask]
     )
 
+    return {
+        "probabilities": probabilities,
+        "predictions": predictions,
+        "labels": labels,
+        "test_mask": test_mask,
+        "accuracy": float(accuracy),
+        "best_epoch": best_epoch
+    }
 
-# ============================================================
-# 4. 节点预测熵
-# ============================================================
 
-def calculate_entropy(probabilities):
+# -------------------- Forman-Ricci 曲率 --------------------
+
+def calculate_curvature(num_nodes, edge_index):
+
+    edges = edge_index.cpu().numpy()
+
+    degrees = np.bincount(
+        edges[0],
+        minlength=num_nodes
+    )
+
+    # 无向边只保留 u < v 的一份
+    mask = edges[0] < edges[1]
+    undirected_edges = edges[:, mask].T
+
+    curvature = np.array([
+        4.0 - degrees[u] - degrees[v]
+        for u, v in undirected_edges
+    ])
+
+    return undirected_edges, curvature
+
+
+# -------------------- 预测熵 --------------------
+
+def normalized_entropy(probabilities):
 
     eps = 1e-12
+    p = np.clip(probabilities, eps, 1.0)
 
     entropy = -np.sum(
-        probabilities * np.log(probabilities + eps),
+        p * np.log(p),
         axis=1
     )
 
     num_classes = probabilities.shape[1]
 
-    normalized_entropy = entropy / np.log(num_classes)
-
-    return normalized_entropy
+    return entropy / np.log(num_classes)
 
 
-# ============================================================
-# 5. JS 散度
-# ============================================================
+# -------------------- JS 散度 --------------------
 
-def calculate_js(prob_u, prob_v):
+def js_divergence(p, q):
 
     eps = 1e-12
 
-    middle = (prob_u + prob_v) / 2.0
+    p = np.clip(p, eps, 1.0)
+    q = np.clip(q, eps, 1.0)
 
-    kl_u = np.sum(
-        prob_u * np.log(
-            (prob_u + eps) / (middle + eps)
+    p = p / p.sum()
+    q = q / q.sum()
+
+    m = 0.5 * (p + q)
+
+    kl_pm = np.sum(p * np.log(p / m))
+    kl_qm = np.sum(q * np.log(q / m))
+
+    return 0.5 * (kl_pm + kl_qm)
+
+
+# -------------------- 构建测试节点分析表 --------------------
+
+def build_node_analysis(data, result):
+
+    probabilities = result["probabilities"]
+    predictions = result["predictions"]
+    labels = result["labels"]
+    test_mask = result["test_mask"]
+
+    num_nodes = data.num_nodes
+
+    edges, curvature = calculate_curvature(
+        num_nodes,
+        data.edge_index
+    )
+
+    entropy = normalized_entropy(probabilities)
+
+    # 每个节点自己的预测是否错误
+    node_error = (predictions != labels).astype(int)
+
+    curv_sum = np.zeros(num_nodes)
+    js_sum = np.zeros(num_nodes)
+    neighbor_entropy_sum = np.zeros(num_nodes)
+    edge_count = np.zeros(num_nodes, dtype=int)
+
+    edge_js = np.zeros(len(edges))
+
+    for i, (u, v) in enumerate(edges):
+
+        js_value = js_divergence(
+            probabilities[u],
+            probabilities[v]
         )
+
+        edge_js[i] = js_value
+
+        curv_sum[u] += curvature[i]
+        curv_sum[v] += curvature[i]
+
+        js_sum[u] += js_value
+        js_sum[v] += js_value
+
+        neighbor_entropy_sum[u] += entropy[v]
+        neighbor_entropy_sum[v] += entropy[u]
+
+        edge_count[u] += 1
+        edge_count[v] += 1
+
+    valid = edge_count > 0
+
+    mean_curvature = np.zeros(num_nodes)
+    mean_js = np.zeros(num_nodes)
+    mean_neighbor_entropy = np.zeros(num_nodes)
+
+    mean_curvature[valid] = curv_sum[valid] / edge_count[valid]
+    mean_js[valid] = js_sum[valid] / edge_count[valid]
+
+    mean_neighbor_entropy[valid] = (
+        neighbor_entropy_sum[valid] / edge_count[valid]
     )
 
-    kl_v = np.sum(
-        prob_v * np.log(
-            (prob_v + eps) / (middle + eps)
-        )
-    )
-
-    js = 0.5 * kl_u + 0.5 * kl_v
-
-    return js / np.log(2.0)
-
-
-# ============================================================
-# 6. Forman-Ricci 曲率
-# ============================================================
-
-def calculate_forman_curvature(edge_index, num_nodes):
-
-    edges = edge_index.T
-
-    # 去掉自环
-    edges = edges[edges[:, 0] != edges[:, 1]]
-
-    # 转换为无向边
-    edges = np.sort(edges, axis=1)
-
-    edges = np.unique(edges, axis=0)
-
-    degree = np.bincount(
-        edges.reshape(-1),
-        minlength=num_nodes
-    )
-
-    u = edges[:, 0]
-    v = edges[:, 1]
-
-    # 无权简单图的 Forman-Ricci 曲率
-    curvature = 4.0 - degree[u] - degree[v]
-
-    return edges, curvature
-
-
-# ============================================================
-# 7. 边级别诊断分析
-# ============================================================
-
-def analyze_edges(
-    probabilities,
-    predictions,
-    labels,
-    edge_index,
-    test_mask
-):
-
-    num_nodes = len(labels)
-
-    # 节点预测熵
-    entropy = calculate_entropy(probabilities)
-
-    # 曲率
-    edges, curvature = calculate_forman_curvature(
-        edge_index,
-        num_nodes
-    )
-
-    u = edges[:, 0]
-    v = edges[:, 1]
-
-    # 边两端平均熵
-    edge_entropy = (
-        entropy[u] + entropy[v]
-    ) / 2.0
-
-    # 边两端 JS 散度
-    edge_js = np.array([
-        calculate_js(probabilities[a], probabilities[b])
-        for a, b in edges
-    ])
-
-    # 节点预测错误标记
-    node_error = (
-        predictions != labels
-    ).astype(float)
-
-    # 边两端平均错误率
-    edge_error = (
-        node_error[u] + node_error[v]
-    ) / 2.0
-
-    # 是否至少有一个端点预测错误
-    has_error = (
-        (node_error[u] + node_error[v]) > 0
-    ).astype(float)
-
-    # 真实类别是否不同
-    different_labels = (
-        labels[u] != labels[v]
-    ).astype(float)
-
-    # 置信度修正的语义差异
-    semantic_risk = (
-        (1.0 - entropy[u]) *
-        (1.0 - entropy[v]) *
-        edge_js
-    )
-
-    # 曲率标准化
-    curvature_z = (
-        curvature - np.mean(curvature)
-    ) / (np.std(curvature) + 1e-12)
-
-    results = pd.DataFrame({
-
-        "curvature": curvature,
-        "curvature_z": curvature_z,
-        "entropy": edge_entropy,
-        "JS": edge_js,
-        "semantic_risk": semantic_risk,
-        "edge_error": edge_error,
-        "has_error": has_error,
-        "different_labels": different_labels
-
+    # 每个测试节点只保留一行
+    df = pd.DataFrame({
+        "node_id": np.where(test_mask)[0],
+        "error": node_error[test_mask],
+        "entropy": entropy[test_mask],
+        "mean_neighbor_entropy": mean_neighbor_entropy[test_mask],
+        "mean_forman_curvature": mean_curvature[test_mask],
+        "mean_neighbor_js": mean_js[test_mask],
+        "degree": edge_count[test_mask]
     })
 
-    # 只分析至少有一个端点属于测试集的边
-    test_edge_mask = (
-        test_mask[u] | test_mask[v]
-    )
+    df["has_neighbors"] = df["degree"] > 0
 
-    test_results = results.loc[
-        test_edge_mask
-    ].copy()
-
-    return results, test_results
+    return df, edges, curvature, edge_js
 
 
-# ============================================================
-# 8. 统计分析
-# ============================================================
+# -------------------- Spearman 相关性 --------------------
 
-def analyze_statistics(df, dataset_name, seed):
+def safe_spearman(x, y):
 
-    print("\n" + "-" * 75)
+    x = np.asarray(x, dtype=float)
+    y = np.asarray(y, dtype=float)
 
-    print(
-        f"Dataset: {dataset_name} | Seed: {seed}"
-    )
+    if len(x) < 3:
+        return np.nan, np.nan
 
-    print("-" * 75)
+    if np.std(x) == 0 or np.std(y) == 0:
+        return np.nan, np.nan
 
-    print("\n[1] 边级别统计")
+    r = spearmanr(x, y)
 
-    print(
-        df[
-            [
-                "curvature",
-                "entropy",
-                "JS",
-                "semantic_risk",
-                "edge_error"
-            ]
-        ].describe().round(4)
-    )
+    return float(r.statistic), float(r.pvalue)
 
-    print("\n[2] Spearman 相关性：边属性与错误率")
+
+# -------------------- 多变量逻辑回归 --------------------
+
+def multivariable_analysis(df):
 
     features = [
-        "curvature",
+        "mean_forman_curvature",
         "entropy",
-        "JS",
-        "semantic_risk"
+        "mean_neighbor_js"
     ]
 
-    for feature in features:
+    data = df[df["has_neighbors"]].copy()
 
-        rho, p_value = spearmanr(
-            df[feature],
-            df["edge_error"]
-        )
+    if len(data) < 30 or data["error"].nunique() < 2:
+        return None
 
-        print(
-            f"{feature:18s} "
-            f"rho={rho: .4f} "
-            f"p={p_value:.6f}"
-        )
-
-    print("\n[3] 按 JS 散度四分位分组")
-
-    df = df.copy()
-
-    df["JS_group"] = pd.qcut(
-        df["JS"],
-        q=4,
-        labels=["Q1-low", "Q2", "Q3", "Q4-high"],
-        duplicates="drop"
+    X = data[features].replace(
+        [np.inf, -np.inf],
+        np.nan
     )
 
-    js_table = df.groupby(
-        "JS_group",
-        observed=False
-    ).agg(
-        edge_count=("JS", "count"),
-        mean_entropy=("entropy", "mean"),
-        mean_error=("edge_error", "mean"),
-        error_edge_ratio=("has_error", "mean")
+    valid = X.notna().all(axis=1)
+
+    X = X.loc[valid]
+    y = data.loc[valid, "error"].astype(int)
+
+    if len(X) < 30 or y.nunique() < 2:
+        return None
+
+    scaler = StandardScaler()
+    X_scaled = scaler.fit_transform(X)
+
+    model = LogisticRegression(
+        max_iter=3000,
+        solver="lbfgs"
     )
 
-    print(js_table.round(4))
+    model.fit(X_scaled, y)
 
-    print("\n[4] 按预测熵四分位分组")
+    try:
+        pred_prob = model.predict_proba(X_scaled)[:, 1]
+        auc = roc_auc_score(y, pred_prob)
+    except Exception:
+        auc = np.nan
 
-    df["Entropy_group"] = pd.qcut(
-        df["entropy"],
-        q=4,
-        labels=["Q1-low", "Q2", "Q3", "Q4-high"],
-        duplicates="drop"
-    )
+    output = []
 
-    entropy_table = df.groupby(
-        "Entropy_group",
-        observed=False
-    ).agg(
-        edge_count=("entropy", "count"),
-        mean_JS=("JS", "mean"),
-        mean_error=("edge_error", "mean"),
-        error_edge_ratio=("has_error", "mean")
-    )
+    for name, coef in zip(features, model.coef_[0]):
 
-    print(entropy_table.round(4))
+        output.append({
+            "feature": name,
+            "standardized_coefficient": float(coef),
+            "odds_ratio_per_1SD": float(np.exp(coef))
+        })
 
-    print("\n[5] 结构—语义冲突边分析")
-
-    high_curvature = (
-        df["curvature_z"] >=
-        df["curvature_z"].quantile(0.75)
-    )
-
-    high_js = (
-        df["JS"] >= df["JS"].quantile(0.75)
-    )
-
-    high_confidence = (
-        df["entropy"] <=
-        df["entropy"].quantile(0.50)
-    )
-
-    conflict = (
-        high_curvature &
-        high_js &
-        high_confidence
-    )
-
-    normal = ~conflict
-
-    print("冲突边数量:", int(conflict.sum()))
-    print("普通边数量:", int(normal.sum()))
-
-    if conflict.sum() > 0 and normal.sum() > 0:
-
-        conflict_error = df.loc[
-            conflict, "edge_error"
-        ].mean()
-
-        normal_error = df.loc[
-            normal, "edge_error"
-        ].mean()
-
-        print(
-            "冲突边平均错误率:",
-            round(conflict_error, 4)
-        )
-
-        print(
-            "普通边平均错误率:",
-            round(normal_error, 4)
-        )
-
-        print(
-            "差值:",
-            round(conflict_error - normal_error, 4)
-        )
-
-    else:
-
-        print("冲突边或普通边数量不足，暂不比较。")
-
-    print("\n[6] 跨类别边分析")
-
-    same_class = (
-        df["different_labels"] == 0
-    )
-
-    cross_class = (
-        df["different_labels"] == 1
-    )
-
-    print(
-        "跨类别边比例:",
-        round(df["different_labels"].mean(), 4)
-    )
-
-    if cross_class.sum() > 0:
-
-        print(
-            "跨类别边平均错误率:",
-            round(
-                df.loc[
-                    cross_class, "edge_error"
-                ].mean(),
-                4
-            )
-        )
-
-    if same_class.sum() > 0:
-
-        print(
-            "同类别边平均错误率:",
-            round(
-                df.loc[
-                    same_class, "edge_error"
-                ].mean(),
-                4
-            )
-        )
+    return {
+        "n": len(X),
+        "error_count": int(y.sum()),
+        "auc_in_sample_descriptive_only": float(auc),
+        "coefficients": pd.DataFrame(output)
+    }
 
 
 # ============================================================
-# 9. 主实验
+# 主实验
 # ============================================================
 
-all_summary = []
+all_node_results = []
+all_corr_results = []
+all_accuracy_results = []
+all_regression_results = []
 all_edge_results = []
 
 for dataset_name in DATASETS:
 
-    print("\n\n")
-
-    print("#" * 75)
+    print("\n" + "=" * 70)
     print("DATASET:", dataset_name)
-    print("#" * 75)
+    print("=" * 70)
 
-    dataset = Planetoid(
-        root=os.path.join(ROOT, dataset_name),
-        name=dataset_name
+    dataset, data = load_dataset(dataset_name)
+
+    print(
+        "Nodes:", data.num_nodes,
+        "| Features:", data.num_features,
+        "| Classes:", dataset.num_classes,
+        "| Undirected edges:", data.edge_index.size(1) // 2
     )
-
-    data = dataset[0]
-
-    num_classes = dataset.num_classes
-
-    print("节点数:", data.num_nodes)
-    print("边数:", data.num_edges)
-    print("特征维度:", dataset.num_features)
-    print("类别数:", num_classes)
 
     for seed in SEEDS:
 
-        print("\n训练 GAT，Seed =", seed)
+        print("\nSeed:", seed)
 
-        (
-            probabilities,
-            predictions,
-            labels,
-            edge_index,
-            test_mask,
-            test_acc,
-            best_epoch
-        ) = train_gat(
-            data,
-            seed,
-            num_classes
-        )
+        result = train_gat(data, seed)
 
-        print("最佳训练轮数:", best_epoch)
+        print("Best epoch:", result["best_epoch"])
+        print("Test accuracy:", round(result["accuracy"], 4))
 
-        print(
-            "Test Accuracy:",
-            round(test_acc, 4)
-        )
-
-        all_edges, test_edges = analyze_edges(
-            probabilities,
-            predictions,
-            labels,
-            edge_index,
-            test_mask
-        )
-
-        print("全部边数量:", len(all_edges))
-
-        print(
-            "测试节点关联边数量:",
-            len(test_edges)
-        )
-
-        analyze_statistics(
-            test_edges,
-            dataset_name,
-            seed
-        )
-
-        test_edges["dataset"] = dataset_name
-        test_edges["seed"] = seed
-
-        all_edge_results.append(test_edges)
-
-        all_summary.append({
-
+        all_accuracy_results.append({
             "dataset": dataset_name,
             "seed": seed,
-            "test_accuracy": test_acc,
-            "best_epoch": best_epoch,
-            "num_edges": len(all_edges),
-            "num_test_edges": len(test_edges)
-
+            "test_accuracy": result["accuracy"],
+            "best_epoch": result["best_epoch"]
         })
 
+        df, edges, curvature, edge_js = build_node_analysis(
+            data,
+            result
+        )
+
+        df["dataset"] = dataset_name
+        df["seed"] = seed
+
+        all_node_results.append(df)
+
+        # 节点级相关性
+        print("\nNode-level Spearman correlations:")
+
+        features = [
+            "entropy",
+            "mean_neighbor_entropy",
+            "mean_forman_curvature",
+            "mean_neighbor_js"
+        ]
+
+        for feature in features:
+
+            rho, p = safe_spearman(
+                df[feature],
+                df["error"]
+            )
+
+            print(
+                f"{feature:28s} "
+                f"rho={rho: .4f} "
+                f"p={p:.4g}"
+            )
+
+            all_corr_results.append({
+                "dataset": dataset_name,
+                "seed": seed,
+                "analysis": "node_level",
+                "feature": feature,
+                "rho": rho,
+                "p_value_descriptive_only": p,
+                "n": len(df)
+            })
+
+        # 熵四分位错误率
+        try:
+
+            df["entropy_group"] = pd.qcut(
+                df["entropy"],
+                q=4,
+                labels=["Q1_low", "Q2", "Q3", "Q4_high"],
+                duplicates="drop"
+            )
+
+            group_result = (
+                df.groupby("entropy_group", observed=False)["error"]
+                .agg(["mean", "count"])
+            )
+
+            print("\nError rate by entropy quartile:")
+            print(group_result)
+
+        except Exception as e:
+            print("Quartile analysis skipped:", e)
+
+        # 多变量逻辑回归
+        regression = multivariable_analysis(df)
+
+        print("\nMultivariable logistic regression:")
+
+        if regression is None:
+
+            print("Not enough usable observations.")
+
+        else:
+
+            print("Sample size:", regression["n"])
+            print("Error count:", regression["error_count"])
+            print(
+                "Descriptive in-sample AUC:",
+                round(
+                    regression["auc_in_sample_descriptive_only"],
+                    4
+                )
+            )
+
+            print(regression["coefficients"].to_string(index=False))
+
+            for _, row in regression["coefficients"].iterrows():
+
+                all_regression_results.append({
+                    "dataset": dataset_name,
+                    "seed": seed,
+                    "n": regression["n"],
+                    "error_count": regression["error_count"],
+                    "feature": row["feature"],
+                    "standardized_coefficient":
+                        row["standardized_coefficient"],
+                    "odds_ratio_per_1SD":
+                        row["odds_ratio_per_1SD"],
+                    "auc_in_sample_descriptive_only":
+                        regression["auc_in_sample_descriptive_only"]
+                })
+
+        # 只分析测试-测试边，不混入训练/验证节点
+        test_mask = result["test_mask"]
+
+        test_test_mask = (
+            test_mask[edges[:, 0]] &
+            test_mask[edges[:, 1]]
+        )
+
+        if test_test_mask.sum() > 0:
+
+            test_curv = curvature[test_test_mask]
+            test_js = edge_js[test_test_mask]
+
+            edge_rho, _ = safe_spearman(
+                test_curv,
+                test_js
+            )
+
+            edge_row = {
+                "dataset": dataset_name,
+                "seed": seed,
+                "test_test_edge_count": int(test_test_mask.sum()),
+                "mean_curvature": float(np.mean(test_curv)),
+                "mean_js": float(np.mean(test_js)),
+                "curvature_js_spearman": edge_rho
+            }
+
+        else:
+
+            edge_row = {
+                "dataset": dataset_name,
+                "seed": seed,
+                "test_test_edge_count": 0,
+                "mean_curvature": np.nan,
+                "mean_js": np.nan,
+                "curvature_js_spearman": np.nan
+            }
+
+        all_edge_results.append(edge_row)
+
+        print("\nTest-test edge summary:")
+        print(edge_row)
+
 
 # ============================================================
-# 10. 汇总结果
+# 汇总结果
 # ============================================================
 
-summary_df = pd.DataFrame(all_summary)
-
-edge_df = pd.concat(
-    all_edge_results,
+node_results = pd.concat(
+    all_node_results,
     ignore_index=True
 )
 
-print("\n\n")
+corr_results = pd.DataFrame(all_corr_results)
+accuracy_results = pd.DataFrame(all_accuracy_results)
+regression_results = pd.DataFrame(all_regression_results)
+edge_results = pd.DataFrame(all_edge_results)
 
-print("=" * 75)
-print("FINAL SUMMARY")
-print("=" * 75)
-
-print("\n[1] 每次实验结果")
-
-print(
-    summary_df.round(4).to_string(index=False)
+node_results.to_csv(
+    os.path.join(ROOT, "node_level_results.csv"),
+    index=False
 )
 
-print("\n[2] 各数据集平均准确率")
-
-print(
-    summary_df.groupby("dataset")[
-        "test_accuracy"
-    ].agg(["mean", "std"]).round(4)
+corr_results.to_csv(
+    os.path.join(ROOT, "correlation_results.csv"),
+    index=False
 )
 
-print("\n[3] 所有数据集总体边级相关性")
+accuracy_results.to_csv(
+    os.path.join(ROOT, "gat_accuracy_results.csv"),
+    index=False
+)
 
-for feature in [
-    "curvature",
-    "entropy",
-    "JS",
-    "semantic_risk"
-]:
+regression_results.to_csv(
+    os.path.join(ROOT, "multivariable_logistic_results.csv"),
+    index=False
+)
 
-    rho, p_value = spearmanr(
-        edge_df[feature],
-        edge_df["edge_error"]
+edge_results.to_csv(
+    os.path.join(ROOT, "test_test_edge_results.csv"),
+    index=False
+)
+
+
+# ============================================================
+# 输出汇总
+# ============================================================
+
+print("\n" + "=" * 70)
+print("FINAL RESULTS")
+print("=" * 70)
+
+print("\nGAT accuracy mean and standard deviation:")
+
+print(
+    accuracy_results.groupby("dataset")["test_accuracy"]
+    .agg(["mean", "std"])
+)
+
+print("\nNode-level correlation results:")
+
+print(
+    corr_results.pivot_table(
+        index=["dataset", "seed"],
+        columns="feature",
+        values="rho"
     )
+)
+
+print("\nMultivariable regression coefficients:")
+
+if len(regression_results) > 0:
 
     print(
-        f"{feature:18s} "
-        f"rho={rho: .4f} "
-        f"p={p_value:.6f}"
+        regression_results.pivot_table(
+            index=["dataset", "seed"],
+            columns="feature",
+            values="standardized_coefficient"
+        )
     )
 
+else:
+
+    print("No valid regression results.")
+
+print("\nTest-test edge results:")
+print(edge_results.to_string(index=False))
+
 
 # ============================================================
-# 11. 保存结果
+# 可视化
 # ============================================================
 
-summary_path = "/content/CS_GAT_summary.csv"
+for dataset_name in DATASETS:
 
-edge_path = "/content/CS_GAT_edge_diagnostics.csv"
+    subset = node_results[
+        node_results["dataset"] == dataset_name
+    ]
 
-summary_df.to_csv(
-    summary_path,
-    index=False
-)
+    fig, axes = plt.subplots(1, 2, figsize=(11, 4))
 
-edge_df.to_csv(
-    edge_path,
-    index=False
-)
+    axes[0].scatter(
+        subset["entropy"],
+        subset["error"],
+        alpha=0.25
+    )
 
-print("\n实验全部完成！")
+    axes[0].set_title(
+        f"{dataset_name}: Entropy vs Test Error"
+    )
 
-print("结果文件：")
-print(summary_path)
-print(edge_path)
+    axes[0].set_xlabel("Normalized prediction entropy")
+    axes[0].set_ylabel("Test-node error (0/1)")
 
-print("\n可以从 Colab 左侧文件栏下载 CSV 文件。")
+    axes[1].scatter(
+        subset["mean_neighbor_js"],
+        subset["error"],
+        alpha=0.25
+    )
+
+    axes[1].set_title(
+        f"{dataset_name}: Neighbor JS vs Test Error"
+    )
+
+    axes[1].set_xlabel("Mean neighbor JS divergence")
+    axes[1].set_ylabel("Test-node error (0/1)")
+
+    plt.tight_layout()
+    plt.show()
+
+
+# ============================================================
+# 保存实验结果压缩包
+# ============================================================
+
+import zipfile
+
+zip_path = os.path.join(ROOT, "CS_GAT_second_round_results.zip")
+
+with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as z:
+
+    for filename in [
+        "node_level_results.csv",
+        "correlation_results.csv",
+        "gat_accuracy_results.csv",
+        "multivariable_logistic_results.csv",
+        "test_test_edge_results.csv"
+    ]:
+
+        z.write(
+            os.path.join(ROOT, filename),
+            arcname=filename
+        )
+
+print("\n实验完成！")
+print("结果目录:", ROOT)
+print("压缩包:", zip_path)
+
+print("\n请下载并发给我：")
+print("CS_GAT_second_round_results.zip")
+
 
