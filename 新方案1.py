@@ -1,38 +1,39 @@
 
 # ============================================================
-# CS-GAT 第二轮诊断实验
-# 数据集：Cora / CiteSeer / PubMed
-# Seeds：25 / 66 / 147
+# Neighbor Conflict Diagnostic Experiment for GAT
+# Datasets: Cora / CiteSeer / PubMed
+# Seeds: 25, 66, 147
 #
-# 目的：
-# 1. 修正测试节点错误率统计
-# 2. 分析 Forman-Ricci 曲率、预测熵、JS 散度
-# 3. 使用多变量逻辑回归检验三个指标的独立关联
-# 4. 保存完整 CSV 结果
+# Purpose:
+# 1. Measure disagreement among neighbor predictions.
+# 2. Measure disagreement between center and neighbor predictions.
+# 3. Test whether neighbor probability fusion helps or hurts.
+#
+# This is a diagnostic experiment, NOT a new GAT model.
 # ============================================================
 
 import os
+import copy
 import random
+import zipfile
 import warnings
+
+warnings.filterwarnings("ignore")
+
 import numpy as np
 import pandas as pd
 import torch
 import torch.nn.functional as F
-import matplotlib.pyplot as plt
 
 from scipy.stats import spearmanr
-from sklearn.preprocessing import StandardScaler
-from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import roc_auc_score
 from torch_geometric.datasets import Planetoid
 from torch_geometric.nn import GATConv
 from torch_geometric.utils import to_undirected, remove_self_loops
 
-warnings.filterwarnings("ignore")
+# ---------------------------
+# 1. Configuration
+# ---------------------------
 
-# -------------------- 参数设置 --------------------
-
-ROOT = "/content/CS_GAT_data"
 DATASETS = ["Cora", "CiteSeer", "PubMed"]
 SEEDS = [25, 66, 147]
 
@@ -41,99 +42,234 @@ HEADS = 8
 DROPOUT = 0.6
 LR = 0.005
 WEIGHT_DECAY = 0.0005
+
 MAX_EPOCHS = 500
 PATIENCE = 100
 
+FUSION_LAMBDAS = [0.25, 0.50, 0.75]
+
+OUTPUT_DIR = "/content/Neighbor_Conflict_Results"
+os.makedirs(OUTPUT_DIR, exist_ok=True)
+
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-os.makedirs(ROOT, exist_ok=True)
 
 print("=" * 70)
-print("CS-GAT SECOND ROUND DIAGNOSTIC EXPERIMENT")
+print("NEIGHBOR CONFLICT DIAGNOSTIC EXPERIMENT")
 print("Device:", DEVICE)
+print("Datasets:", DATASETS)
+print("Seeds:", SEEDS)
 print("=" * 70)
 
 
-# -------------------- 随机种子 --------------------
+# ---------------------------
+# 2. Reproducibility
+# ---------------------------
 
 def set_seed(seed):
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
+
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
 
 
-# -------------------- GAT 模型 --------------------
+# ---------------------------
+# 3. GAT model
+# ---------------------------
 
 class GAT(torch.nn.Module):
-    def __init__(self, in_channels, hidden_channels, out_channels):
+
+    def __init__(self, num_features, num_classes):
         super().__init__()
 
         self.conv1 = GATConv(
-            in_channels,
-            hidden_channels,
+            num_features,
+            HIDDEN,
             heads=HEADS,
-            dropout=DROPOUT,
-            concat=True
+            dropout=DROPOUT
         )
 
         self.conv2 = GATConv(
-            hidden_channels * HEADS,
-            out_channels,
+            HIDDEN * HEADS,
+            num_classes,
             heads=1,
             concat=False,
             dropout=DROPOUT
         )
 
     def forward(self, x, edge_index):
-        x = F.dropout(x, p=DROPOUT, training=self.training)
+
+        x = F.dropout(
+            x,
+            p=DROPOUT,
+            training=self.training
+        )
+
         x = self.conv1(x, edge_index)
         x = F.elu(x)
 
-        x = F.dropout(x, p=DROPOUT, training=self.training)
+        x = F.dropout(
+            x,
+            p=DROPOUT,
+            training=self.training
+        )
+
         x = self.conv2(x, edge_index)
 
         return x
 
 
-# -------------------- 加载数据集 --------------------
+# ---------------------------
+# 4. Entropy and JS divergence
+# ---------------------------
 
-def load_dataset(name):
-    dataset = Planetoid(
-        root=os.path.join(ROOT, name),
-        name=name
+def entropy(prob):
+    prob = prob.clamp(min=1e-12)
+    return -(prob * prob.log()).sum(dim=-1)
+
+
+def normalized_entropy(prob):
+    num_classes = prob.size(-1)
+
+    if num_classes <= 1:
+        return torch.zeros(
+            prob.size(0),
+            device=prob.device
+        )
+
+    return entropy(prob) / np.log(num_classes)
+
+
+def js_divergence(p, q):
+    """
+    Jensen-Shannon divergence between two probability distributions.
+    Normalized to [0, 1] by dividing by log(2).
+    """
+
+    p = p.clamp(min=1e-12)
+    q = q.clamp(min=1e-12)
+
+    m = 0.5 * (p + q)
+
+    js = (
+        entropy(m)
+        - 0.5 * entropy(p)
+        - 0.5 * entropy(q)
     )
 
-    data = dataset[0]
+    return (js / np.log(2)).clamp(min=0.0, max=1.0)
 
-    edge_index = to_undirected(
-        data.edge_index,
-        num_nodes=data.num_nodes
+
+# ---------------------------
+# 5. Calculate neighborhood
+#    prediction statistics
+# ---------------------------
+
+@torch.no_grad()
+def calculate_neighbor_statistics(prob, edge_index):
+
+    num_nodes = prob.size(0)
+    num_classes = prob.size(1)
+
+    src = edge_index[0]
+    dst = edge_index[1]
+
+    # Aggregate neighbor probabilities for each center node.
+    neighbor_prob_sum = torch.zeros(
+        (num_nodes, num_classes),
+        device=prob.device
     )
 
-    edge_index, _ = remove_self_loops(edge_index)
-    data.edge_index = edge_index
+    neighbor_prob_sum.index_add_(
+        0,
+        dst,
+        prob[src]
+    )
 
-    return dataset, data
+    degree = torch.zeros(
+        num_nodes,
+        device=prob.device
+    )
+
+    degree.index_add_(
+        0,
+        dst,
+        torch.ones_like(dst, dtype=torch.float)
+    )
+
+    safe_degree = degree.clamp(min=1.0)
+
+    neighbor_mean_prob = (
+        neighbor_prob_sum / safe_degree.unsqueeze(-1)
+    )
+
+    # 1. Average prediction entropy among neighbors.
+    node_entropy = normalized_entropy(prob)
+
+    neighbor_entropy_sum = torch.zeros(
+        num_nodes,
+        device=prob.device
+    )
+
+    neighbor_entropy_sum.index_add_(
+        0,
+        dst,
+        node_entropy[src]
+    )
+
+    mean_neighbor_entropy = (
+        neighbor_entropy_sum / safe_degree
+    )
+
+    # 2. Generalized Jensen-Shannon divergence among neighbors.
+    #
+    # H(mean neighbor prediction)
+    # - mean(H(individual neighbor prediction))
+    #
+    neighbor_mean_entropy = normalized_entropy(
+        neighbor_mean_prob
+    )
+
+    neighbor_disagreement = (
+        neighbor_mean_entropy - mean_neighbor_entropy
+    ).clamp(min=0.0, max=1.0)
+
+    # 3. Disagreement between center prediction
+    #    and the average prediction of its neighbors.
+    center_neighbor_js = js_divergence(
+        prob,
+        neighbor_mean_prob
+    )
+
+    # Isolated nodes have no neighbor information.
+    valid_neighbor = degree > 0
+
+    neighbor_disagreement[~valid_neighbor] = 0.0
+    center_neighbor_js[~valid_neighbor] = 0.0
+
+    return {
+        "degree": degree,
+        "neighbor_mean_prob": neighbor_mean_prob,
+        "mean_neighbor_entropy": mean_neighbor_entropy,
+        "neighbor_disagreement": neighbor_disagreement,
+        "center_neighbor_js": center_neighbor_js,
+        "valid_neighbor": valid_neighbor
+    }
 
 
-# -------------------- 训练 GAT --------------------
+# ---------------------------
+# 6. Train one GAT
+# ---------------------------
 
 def train_gat(data, seed):
+
     set_seed(seed)
 
     model = GAT(
         data.num_features,
-        HIDDEN,
         int(data.y.max().item()) + 1
     ).to(DEVICE)
-
-    x = data.x.to(DEVICE)
-    y = data.y.to(DEVICE)
-    edge_index = data.edge_index.to(DEVICE)
-
-    train_mask = data.train_mask.to(DEVICE)
-    val_mask = data.val_mask.to(DEVICE)
 
     optimizer = torch.optim.Adam(
         model.parameters(),
@@ -141,10 +277,18 @@ def train_gat(data, seed):
         weight_decay=WEIGHT_DECAY
     )
 
-    best_val_loss = float("inf")
-    best_state = None
+    x = data.x.to(DEVICE)
+    edge_index = data.edge_index.to(DEVICE)
+    y = data.y.to(DEVICE)
+
+    train_mask = data.train_mask.to(DEVICE)
+    val_mask = data.val_mask.to(DEVICE)
+    test_mask = data.test_mask.to(DEVICE)
+
+    best_val_acc = -1.0
     best_epoch = 0
-    wait = 0
+    best_state = None
+    patience_counter = 0
 
     for epoch in range(1, MAX_EPOCHS + 1):
 
@@ -152,6 +296,7 @@ def train_gat(data, seed):
         optimizer.zero_grad()
 
         logits = model(x, edge_index)
+
         loss = F.cross_entropy(
             logits[train_mask],
             y[train_mask]
@@ -163,278 +308,130 @@ def train_gat(data, seed):
         model.eval()
 
         with torch.no_grad():
+
             val_logits = model(x, edge_index)
-            val_loss = F.cross_entropy(
-                val_logits[val_mask],
-                y[val_mask]
-            ).item()
 
-        if val_loss < best_val_loss:
-            best_val_loss = val_loss
-            best_state = {
-                k: v.detach().cpu().clone()
-                for k, v in model.state_dict().items()
-            }
+            val_pred = val_logits[val_mask].argmax(dim=1)
+
+            val_acc = (
+                val_pred == y[val_mask]
+            ).float().mean().item()
+
+        if val_acc > best_val_acc:
+
+            best_val_acc = val_acc
             best_epoch = epoch
-            wait = 0
-        else:
-            wait += 1
 
-        if wait >= PATIENCE:
+            best_state = copy.deepcopy(
+                model.state_dict()
+            )
+
+            patience_counter = 0
+
+        else:
+
+            patience_counter += 1
+
+        if patience_counter >= PATIENCE:
             break
 
     model.load_state_dict(best_state)
     model.eval()
 
     with torch.no_grad():
+
         logits = model(x, edge_index)
-        probabilities = F.softmax(logits, dim=1).cpu().numpy()
-        predictions = logits.argmax(dim=1).cpu().numpy()
+        prob = F.softmax(logits, dim=-1)
 
-    labels = data.y.cpu().numpy()
-    test_mask = data.test_mask.cpu().numpy().astype(bool)
+        pred = prob.argmax(dim=-1)
 
-    accuracy = np.mean(
-        predictions[test_mask] == labels[test_mask]
-    )
+        test_acc = (
+            pred[test_mask] == y[test_mask]
+        ).float().mean().item()
 
     return {
-        "probabilities": probabilities,
-        "predictions": predictions,
-        "labels": labels,
-        "test_mask": test_mask,
-        "accuracy": float(accuracy),
+        "model": model,
+        "prob": prob,
+        "pred": pred,
+        "test_acc": test_acc,
         "best_epoch": best_epoch
     }
 
 
-# -------------------- Forman-Ricci 曲率 --------------------
+# ---------------------------
+# 7. Evaluate probability fusion
+# ---------------------------
 
-def calculate_curvature(num_nodes, edge_index):
+def evaluate_fusion(
+    center_prob,
+    neighbor_prob,
+    true_labels,
+    lambdas
+):
 
-    edges = edge_index.cpu().numpy()
+    center_pred = center_prob.argmax(dim=1)
 
-    degrees = np.bincount(
-        edges[0],
-        minlength=num_nodes
+    center_correct = (
+        center_pred == true_labels
     )
 
-    # 无向边只保留 u < v 的一份
-    mask = edges[0] < edges[1]
-    undirected_edges = edges[:, mask].T
+    results = []
 
-    curvature = np.array([
-        4.0 - degrees[u] - degrees[v]
-        for u, v in undirected_edges
-    ])
+    for lam in lambdas:
 
-    return undirected_edges, curvature
-
-
-# -------------------- 预测熵 --------------------
-
-def normalized_entropy(probabilities):
-
-    eps = 1e-12
-    p = np.clip(probabilities, eps, 1.0)
-
-    entropy = -np.sum(
-        p * np.log(p),
-        axis=1
-    )
-
-    num_classes = probabilities.shape[1]
-
-    return entropy / np.log(num_classes)
-
-
-# -------------------- JS 散度 --------------------
-
-def js_divergence(p, q):
-
-    eps = 1e-12
-
-    p = np.clip(p, eps, 1.0)
-    q = np.clip(q, eps, 1.0)
-
-    p = p / p.sum()
-    q = q / q.sum()
-
-    m = 0.5 * (p + q)
-
-    kl_pm = np.sum(p * np.log(p / m))
-    kl_qm = np.sum(q * np.log(q / m))
-
-    return 0.5 * (kl_pm + kl_qm)
-
-
-# -------------------- 构建测试节点分析表 --------------------
-
-def build_node_analysis(data, result):
-
-    probabilities = result["probabilities"]
-    predictions = result["predictions"]
-    labels = result["labels"]
-    test_mask = result["test_mask"]
-
-    num_nodes = data.num_nodes
-
-    edges, curvature = calculate_curvature(
-        num_nodes,
-        data.edge_index
-    )
-
-    entropy = normalized_entropy(probabilities)
-
-    # 每个节点自己的预测是否错误
-    node_error = (predictions != labels).astype(int)
-
-    curv_sum = np.zeros(num_nodes)
-    js_sum = np.zeros(num_nodes)
-    neighbor_entropy_sum = np.zeros(num_nodes)
-    edge_count = np.zeros(num_nodes, dtype=int)
-
-    edge_js = np.zeros(len(edges))
-
-    for i, (u, v) in enumerate(edges):
-
-        js_value = js_divergence(
-            probabilities[u],
-            probabilities[v]
+        fused_prob = (
+            (1.0 - lam) * center_prob
+            + lam * neighbor_prob
         )
 
-        edge_js[i] = js_value
+        fused_pred = fused_prob.argmax(dim=1)
 
-        curv_sum[u] += curvature[i]
-        curv_sum[v] += curvature[i]
+        fused_correct = (
+            fused_pred == true_labels
+        )
 
-        js_sum[u] += js_value
-        js_sum[v] += js_value
+        improved = (
+            (~center_correct) & fused_correct
+        )
 
-        neighbor_entropy_sum[u] += entropy[v]
-        neighbor_entropy_sum[v] += entropy[u]
+        harmed = (
+            center_correct & (~fused_correct)
+        )
 
-        edge_count[u] += 1
-        edge_count[v] += 1
+        unchanged_correct = (
+            center_correct & fused_correct
+        )
 
-    valid = edge_count > 0
+        unchanged_wrong = (
+            (~center_correct) & (~fused_correct)
+        )
 
-    mean_curvature = np.zeros(num_nodes)
-    mean_js = np.zeros(num_nodes)
-    mean_neighbor_entropy = np.zeros(num_nodes)
-
-    mean_curvature[valid] = curv_sum[valid] / edge_count[valid]
-    mean_js[valid] = js_sum[valid] / edge_count[valid]
-
-    mean_neighbor_entropy[valid] = (
-        neighbor_entropy_sum[valid] / edge_count[valid]
-    )
-
-    # 每个测试节点只保留一行
-    df = pd.DataFrame({
-        "node_id": np.where(test_mask)[0],
-        "error": node_error[test_mask],
-        "entropy": entropy[test_mask],
-        "mean_neighbor_entropy": mean_neighbor_entropy[test_mask],
-        "mean_forman_curvature": mean_curvature[test_mask],
-        "mean_neighbor_js": mean_js[test_mask],
-        "degree": edge_count[test_mask]
-    })
-
-    df["has_neighbors"] = df["degree"] > 0
-
-    return df, edges, curvature, edge_js
-
-
-# -------------------- Spearman 相关性 --------------------
-
-def safe_spearman(x, y):
-
-    x = np.asarray(x, dtype=float)
-    y = np.asarray(y, dtype=float)
-
-    if len(x) < 3:
-        return np.nan, np.nan
-
-    if np.std(x) == 0 or np.std(y) == 0:
-        return np.nan, np.nan
-
-    r = spearmanr(x, y)
-
-    return float(r.statistic), float(r.pvalue)
-
-
-# -------------------- 多变量逻辑回归 --------------------
-
-def multivariable_analysis(df):
-
-    features = [
-        "mean_forman_curvature",
-        "entropy",
-        "mean_neighbor_js"
-    ]
-
-    data = df[df["has_neighbors"]].copy()
-
-    if len(data) < 30 or data["error"].nunique() < 2:
-        return None
-
-    X = data[features].replace(
-        [np.inf, -np.inf],
-        np.nan
-    )
-
-    valid = X.notna().all(axis=1)
-
-    X = X.loc[valid]
-    y = data.loc[valid, "error"].astype(int)
-
-    if len(X) < 30 or y.nunique() < 2:
-        return None
-
-    scaler = StandardScaler()
-    X_scaled = scaler.fit_transform(X)
-
-    model = LogisticRegression(
-        max_iter=3000,
-        solver="lbfgs"
-    )
-
-    model.fit(X_scaled, y)
-
-    try:
-        pred_prob = model.predict_proba(X_scaled)[:, 1]
-        auc = roc_auc_score(y, pred_prob)
-    except Exception:
-        auc = np.nan
-
-    output = []
-
-    for name, coef in zip(features, model.coef_[0]):
-
-        output.append({
-            "feature": name,
-            "standardized_coefficient": float(coef),
-            "odds_ratio_per_1SD": float(np.exp(coef))
+        results.append({
+            "lambda": lam,
+            "fusion_accuracy": fused_correct.float().mean().item(),
+            "center_accuracy": center_correct.float().mean().item(),
+            "improved_count": int(improved.sum().item()),
+            "harmed_count": int(harmed.sum().item()),
+            "unchanged_correct_count": int(
+                unchanged_correct.sum().item()
+            ),
+            "unchanged_wrong_count": int(
+                unchanged_wrong.sum().item()
+            )
         })
 
-    return {
-        "n": len(X),
-        "error_count": int(y.sum()),
-        "auc_in_sample_descriptive_only": float(auc),
-        "coefficients": pd.DataFrame(output)
-    }
+    return results
 
 
-# ============================================================
-# 主实验
-# ============================================================
+# ---------------------------
+# 8. Main experiment
+# ---------------------------
 
-all_node_results = []
-all_corr_results = []
-all_accuracy_results = []
-all_regression_results = []
-all_edge_results = []
+node_records = []
+correlation_records = []
+quartile_records = []
+fusion_records = []
+accuracy_records = []
 
 for dataset_name in DATASETS:
 
@@ -442,13 +439,25 @@ for dataset_name in DATASETS:
     print("DATASET:", dataset_name)
     print("=" * 70)
 
-    dataset, data = load_dataset(dataset_name)
+    dataset = Planetoid(
+        root=f"/content/CS_GAT_data/{dataset_name}",
+        name=dataset_name
+    )
+
+    data = dataset[0]
+
+    # Make graph undirected and remove self-loops.
+    edge_index = to_undirected(data.edge_index)
+
+    edge_index, _ = remove_self_loops(edge_index)
+
+    data.edge_index = edge_index
 
     print(
         "Nodes:", data.num_nodes,
         "| Features:", data.num_features,
         "| Classes:", dataset.num_classes,
-        "| Undirected edges:", data.edge_index.size(1) // 2
+        "| Edges:", data.edge_index.size(1) // 2
     )
 
     for seed in SEEDS:
@@ -457,318 +466,369 @@ for dataset_name in DATASETS:
 
         result = train_gat(data, seed)
 
-        print("Best epoch:", result["best_epoch"])
-        print("Test accuracy:", round(result["accuracy"], 4))
+        prob = result["prob"]
+        pred = result["pred"]
 
-        all_accuracy_results.append({
-            "dataset": dataset_name,
-            "seed": seed,
-            "test_accuracy": result["accuracy"],
-            "best_epoch": result["best_epoch"]
-        })
+        y = data.y.to(DEVICE)
+        test_mask = data.test_mask.to(DEVICE)
 
-        df, edges, curvature, edge_js = build_node_analysis(
-            data,
-            result
+        test_indices = torch.where(test_mask)[0]
+
+        test_prob = prob[test_mask]
+        test_pred = pred[test_mask]
+        test_y = y[test_mask]
+
+        own_correct = (
+            test_pred == test_y
         )
 
-        df["dataset"] = dataset_name
-        df["seed"] = seed
+        own_error = (
+            ~own_correct
+        ).float()
 
-        all_node_results.append(df)
+        # Neighbor statistics for all nodes.
+        stats = calculate_neighbor_statistics(
+            prob,
+            data.edge_index.to(DEVICE)
+        )
 
-        # 节点级相关性
-        print("\nNode-level Spearman correlations:")
+        neighbor_prob = stats["neighbor_mean_prob"][test_mask]
 
-        features = [
-            "entropy",
-            "mean_neighbor_entropy",
-            "mean_forman_curvature",
-            "mean_neighbor_js"
-        ]
+        valid_neighbor = stats["valid_neighbor"][test_mask]
 
-        for feature in features:
+        # Neighbor-only predictions.
+        neighbor_pred = neighbor_prob.argmax(dim=1)
 
-            rho, p = safe_spearman(
-                df[feature],
-                df["error"]
+        neighbor_correct = (
+            neighbor_pred == test_y
+        )
+
+        # Select test nodes with at least one neighbor.
+        valid_indices = torch.where(valid_neighbor)[0]
+
+        if len(valid_indices) == 0:
+            print("No valid test nodes with neighbors.")
+            continue
+
+        # Extract test-node statistics.
+        test_entropy = normalized_entropy(test_prob)
+
+        test_neighbor_entropy = (
+            stats["mean_neighbor_entropy"][test_mask]
+        )
+
+        test_disagreement = (
+            stats["neighbor_disagreement"][test_mask]
+        )
+
+        test_center_neighbor_js = (
+            stats["center_neighbor_js"][test_mask]
+        )
+
+        test_degree = (
+            stats["degree"][test_mask]
+        )
+
+        # Only evaluate nodes with neighbors.
+        idx = valid_indices
+
+        e = own_error[idx]
+        d = test_disagreement[idx]
+        cjs = test_center_neighbor_js[idx]
+        ent = test_entropy[idx]
+        nent = test_neighbor_entropy[idx]
+
+        def safe_spearman(a, b):
+
+            a = np.asarray(a)
+            b = np.asarray(b)
+
+            if len(a) < 3:
+                return np.nan, np.nan
+
+            if np.std(a) == 0 or np.std(b) == 0:
+                return np.nan, np.nan
+
+            rho, p = spearmanr(a, b)
+
+            return float(rho), float(p)
+
+        # Correlations with node classification errors.
+        for feature_name, values in [
+            ("neighbor_disagreement", d),
+            ("center_neighbor_js", cjs),
+            ("center_entropy", ent[idx]),
+            ("mean_neighbor_entropy", nent)
+        ]:
+
+            rho, p_value = safe_spearman(
+                values.cpu().numpy(),
+                e.cpu().numpy()
             )
 
-            print(
-                f"{feature:28s} "
-                f"rho={rho: .4f} "
-                f"p={p:.4g}"
-            )
-
-            all_corr_results.append({
+            correlation_records.append({
                 "dataset": dataset_name,
                 "seed": seed,
-                "analysis": "node_level",
-                "feature": feature,
-                "rho": rho,
-                "p_value_descriptive_only": p,
-                "n": len(df)
+                "feature": feature_name,
+                "spearman_rho": rho,
+                "p_value": p_value,
+                "sample_size": len(idx)
             })
 
-        # 熵四分位错误率
-        try:
+        # Save node-level records.
+        for local_i, global_i in enumerate(test_indices.tolist()):
 
-            df["entropy_group"] = pd.qcut(
-                df["entropy"],
-                q=4,
-                labels=["Q1_low", "Q2", "Q3", "Q4_high"],
-                duplicates="drop"
-            )
+            node_records.append({
 
-            group_result = (
-                df.groupby("entropy_group", observed=False)["error"]
-                .agg(["mean", "count"])
-            )
+                "dataset": dataset_name,
+                "seed": seed,
+                "node_id": int(global_i),
 
-            print("\nError rate by entropy quartile:")
-            print(group_result)
+                "true_label": int(y[global_i].item()),
+                "predicted_label": int(pred[global_i].item()),
 
-        except Exception as e:
-            print("Quartile analysis skipped:", e)
+                "own_correct": int(
+                    own_correct[local_i].item()
+                ),
 
-        # 多变量逻辑回归
-        regression = multivariable_analysis(df)
+                "own_error": int(
+                    own_error[local_i].item()
+                ),
 
-        print("\nMultivariable logistic regression:")
+                "center_entropy": float(
+                    test_entropy[local_i].item()
+                ),
 
-        if regression is None:
+                "mean_neighbor_entropy": float(
+                    test_neighbor_entropy[local_i].item()
+                ),
 
-            print("Not enough usable observations.")
+                "neighbor_disagreement": float(
+                    test_disagreement[local_i].item()
+                ),
 
-        else:
+                "center_neighbor_js": float(
+                    test_center_neighbor_js[local_i].item()
+                ),
 
-            print("Sample size:", regression["n"])
-            print("Error count:", regression["error_count"])
-            print(
-                "Descriptive in-sample AUC:",
-                round(
-                    regression["auc_in_sample_descriptive_only"],
-                    4
+                "degree": int(
+                    test_degree[local_i].item()
+                ),
+
+                "neighbor_only_correct": int(
+                    neighbor_correct[local_i].item()
+                ),
+
+                "has_neighbor": int(
+                    valid_neighbor[local_i].item()
                 )
-            )
+            })
 
-            print(regression["coefficients"].to_string(index=False))
+        # Disagreement quartiles.
+        #
+        # Rank first to ensure four groups even when
+        # some values are tied.
+        disagreement_np = d.cpu().numpy()
+        error_np = e.cpu().numpy()
 
-            for _, row in regression["coefficients"].iterrows():
-
-                all_regression_results.append({
-                    "dataset": dataset_name,
-                    "seed": seed,
-                    "n": regression["n"],
-                    "error_count": regression["error_count"],
-                    "feature": row["feature"],
-                    "standardized_coefficient":
-                        row["standardized_coefficient"],
-                    "odds_ratio_per_1SD":
-                        row["odds_ratio_per_1SD"],
-                    "auc_in_sample_descriptive_only":
-                        regression["auc_in_sample_descriptive_only"]
-                })
-
-        # 只分析测试-测试边，不混入训练/验证节点
-        test_mask = result["test_mask"]
-
-        test_test_mask = (
-            test_mask[edges[:, 0]] &
-            test_mask[edges[:, 1]]
+        quartile = pd.qcut(
+            pd.Series(disagreement_np).rank(method="first"),
+            q=4,
+            labels=["Q1_low", "Q2", "Q3", "Q4_high"]
         )
 
-        if test_test_mask.sum() > 0:
+        quartile_df = pd.DataFrame({
+            "group": quartile,
+            "error": error_np
+        })
 
-            test_curv = curvature[test_test_mask]
-            test_js = edge_js[test_test_mask]
+        for group_name, group in quartile_df.groupby(
+            "group",
+            observed=False
+        ):
 
-            edge_rho, _ = safe_spearman(
-                test_curv,
-                test_js
+            quartile_records.append({
+
+                "dataset": dataset_name,
+                "seed": seed,
+                "disagreement_group": str(group_name),
+
+                "mean_error_rate": (
+                    group["error"].mean()
+                    if len(group) > 0 else np.nan
+                ),
+
+                "count": len(group)
+            })
+
+        # Fusion experiment.
+        fusion_results = evaluate_fusion(
+            test_prob[idx],
+            neighbor_prob[idx],
+            test_y[idx],
+            FUSION_LAMBDAS
+        )
+
+        for item in fusion_results:
+
+            fusion_records.append({
+
+                "dataset": dataset_name,
+                "seed": seed,
+                **item
+            })
+
+        # Dataset baseline.
+        accuracy_records.append({
+
+            "dataset": dataset_name,
+            "seed": seed,
+
+            "test_accuracy": result["test_acc"],
+            "best_epoch": result["best_epoch"],
+
+            "test_nodes": int(test_mask.sum().item()),
+            "valid_test_nodes": len(idx)
+        })
+
+        print("Best epoch:", result["best_epoch"])
+        print("Test accuracy:", round(result["test_acc"], 4))
+
+        print("Neighbor disagreement/error correlation:",
+              correlation_records[-4]["spearman_rho"])
+
+        print("Center-neighbor JS/error correlation:",
+              correlation_records[-3]["spearman_rho"])
+
+        print("Fusion results:")
+
+        for item in fusion_results:
+
+            print(
+                "  lambda =", item["lambda"],
+                "| fusion acc =", round(
+                    item["fusion_accuracy"], 4
+                ),
+                "| improved =", item["improved_count"],
+                "| harmed =", item["harmed_count"]
             )
 
-            edge_row = {
-                "dataset": dataset_name,
-                "seed": seed,
-                "test_test_edge_count": int(test_test_mask.sum()),
-                "mean_curvature": float(np.mean(test_curv)),
-                "mean_js": float(np.mean(test_js)),
-                "curvature_js_spearman": edge_rho
-            }
 
-        else:
+# ---------------------------
+# 9. Save results
+# ---------------------------
 
-            edge_row = {
-                "dataset": dataset_name,
-                "seed": seed,
-                "test_test_edge_count": 0,
-                "mean_curvature": np.nan,
-                "mean_js": np.nan,
-                "curvature_js_spearman": np.nan
-            }
+node_df = pd.DataFrame(node_records)
+corr_df = pd.DataFrame(correlation_records)
+quartile_df = pd.DataFrame(quartile_records)
+fusion_df = pd.DataFrame(fusion_records)
+accuracy_df = pd.DataFrame(accuracy_records)
 
-        all_edge_results.append(edge_row)
+files_to_save = {
+    "node_level_results.csv": node_df,
+    "correlation_results.csv": corr_df,
+    "disagreement_quartile_results.csv": quartile_df,
+    "fusion_results.csv": fusion_df,
+    "gat_accuracy_results.csv": accuracy_df
+}
 
-        print("\nTest-test edge summary:")
-        print(edge_row)
+for filename, df in files_to_save.items():
 
+    path = os.path.join(
+        OUTPUT_DIR,
+        filename
+    )
 
-# ============================================================
-# 汇总结果
-# ============================================================
+    df.to_csv(
+        path,
+        index=False,
+        encoding="utf-8-sig"
+    )
 
-node_results = pd.concat(
-    all_node_results,
-    ignore_index=True
-)
-
-corr_results = pd.DataFrame(all_corr_results)
-accuracy_results = pd.DataFrame(all_accuracy_results)
-regression_results = pd.DataFrame(all_regression_results)
-edge_results = pd.DataFrame(all_edge_results)
-
-node_results.to_csv(
-    os.path.join(ROOT, "node_level_results.csv"),
-    index=False
-)
-
-corr_results.to_csv(
-    os.path.join(ROOT, "correlation_results.csv"),
-    index=False
-)
-
-accuracy_results.to_csv(
-    os.path.join(ROOT, "gat_accuracy_results.csv"),
-    index=False
-)
-
-regression_results.to_csv(
-    os.path.join(ROOT, "multivariable_logistic_results.csv"),
-    index=False
-)
-
-edge_results.to_csv(
-    os.path.join(ROOT, "test_test_edge_results.csv"),
-    index=False
-)
+    print("Saved:", path)
 
 
-# ============================================================
-# 输出汇总
-# ============================================================
+# ---------------------------
+# 10. Summary tables
+# ---------------------------
 
 print("\n" + "=" * 70)
-print("FINAL RESULTS")
+print("FINAL SUMMARY")
 print("=" * 70)
 
-print("\nGAT accuracy mean and standard deviation:")
-
+print("\nGAT accuracy:")
 print(
-    accuracy_results.groupby("dataset")["test_accuracy"]
+    accuracy_df.groupby("dataset")["test_accuracy"]
     .agg(["mean", "std"])
 )
 
-print("\nNode-level correlation results:")
-
+print("\nCorrelation results:")
 print(
-    corr_results.pivot_table(
-        index=["dataset", "seed"],
-        columns="feature",
-        values="rho"
-    )
+    corr_df.groupby(
+        ["dataset", "feature"]
+    )["spearman_rho"].agg(["mean", "std"])
 )
 
-print("\nMultivariable regression coefficients:")
+print("\nDisagreement quartiles:")
+print(
+    quartile_df.groupby(
+        ["dataset", "disagreement_group"],
+        observed=False
+    )["mean_error_rate"].mean()
+)
 
-if len(regression_results) > 0:
+print("\nFusion results:")
+print(
+    fusion_df.groupby(
+        ["dataset", "lambda"]
+    )[[
+        "center_accuracy",
+        "fusion_accuracy",
+        "improved_count",
+        "harmed_count"
+    ]].mean()
+)
 
-    print(
-        regression_results.pivot_table(
-            index=["dataset", "seed"],
-            columns="feature",
-            values="standardized_coefficient"
+
+# ---------------------------
+# 11. Package ZIP
+# ---------------------------
+
+zip_path = os.path.join(
+    OUTPUT_DIR,
+    "Neighbor_Conflict_Diagnostic_Results.zip"
+)
+
+with zipfile.ZipFile(
+    zip_path,
+    "w",
+    zipfile.ZIP_DEFLATED
+) as zf:
+
+    for filename in files_to_save:
+
+        file_path = os.path.join(
+            OUTPUT_DIR,
+            filename
         )
-    )
 
-else:
-
-    print("No valid regression results.")
-
-print("\nTest-test edge results:")
-print(edge_results.to_string(index=False))
-
-
-# ============================================================
-# 可视化
-# ============================================================
-
-for dataset_name in DATASETS:
-
-    subset = node_results[
-        node_results["dataset"] == dataset_name
-    ]
-
-    fig, axes = plt.subplots(1, 2, figsize=(11, 4))
-
-    axes[0].scatter(
-        subset["entropy"],
-        subset["error"],
-        alpha=0.25
-    )
-
-    axes[0].set_title(
-        f"{dataset_name}: Entropy vs Test Error"
-    )
-
-    axes[0].set_xlabel("Normalized prediction entropy")
-    axes[0].set_ylabel("Test-node error (0/1)")
-
-    axes[1].scatter(
-        subset["mean_neighbor_js"],
-        subset["error"],
-        alpha=0.25
-    )
-
-    axes[1].set_title(
-        f"{dataset_name}: Neighbor JS vs Test Error"
-    )
-
-    axes[1].set_xlabel("Mean neighbor JS divergence")
-    axes[1].set_ylabel("Test-node error (0/1)")
-
-    plt.tight_layout()
-    plt.show()
-
-
-# ============================================================
-# 保存实验结果压缩包
-# ============================================================
-
-import zipfile
-
-zip_path = os.path.join(ROOT, "CS_GAT_second_round_results.zip")
-
-with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as z:
-
-    for filename in [
-        "node_level_results.csv",
-        "correlation_results.csv",
-        "gat_accuracy_results.csv",
-        "multivariable_logistic_results.csv",
-        "test_test_edge_results.csv"
-    ]:
-
-        z.write(
-            os.path.join(ROOT, filename),
+        zf.write(
+            file_path,
             arcname=filename
         )
 
-print("\n实验完成！")
-print("结果目录:", ROOT)
-print("压缩包:", zip_path)
+print("\n" + "=" * 70)
+print("EXPERIMENT COMPLETED")
+print("=" * 70)
 
-print("\n请下载并发给我：")
-print("CS_GAT_second_round_results.zip")
+print("Result directory:", OUTPUT_DIR)
+print("ZIP file:", zip_path)
+
+print("\nPlease download and send me:")
+print(zip_path)
+
+# Colab download
+from google.colab import files
+files.download(zip_path)
 
 
