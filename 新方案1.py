@@ -1,10 +1,9 @@
 
 # ============================================================
-# CS-GAT 前期诊断实验
-# 目的：研究图结构曲率与节点预测语义信息之间是否存在冲突
+# CS-GAT 前期诊断实验（修正版）
 # 数据集：Cora / CiteSeer / PubMed
 # 模型：标准 GAT
-# 曲率：Forman-Ricci Curvature
+# 曲率：Forman-Ricci
 # 随机种子：25 / 66 / 147
 # ============================================================
 
@@ -21,25 +20,29 @@ import torch.nn.functional as F
 from scipy.stats import spearmanr
 from torch_geometric.datasets import Planetoid
 from torch_geometric.nn import GATConv
-from torch_geometric.utils import to_undirected, remove_self_loops
 
-# -----------------------------
-# 1. 环境配置
-# -----------------------------
+
+# ============================================================
+# 1. 实验配置
+# ============================================================
 
 print("=" * 75)
 print("CS-GAT Diagnostic Experiment")
 print("=" * 75)
 
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
 SEEDS = [25, 66, 147]
 DATASETS = ["Cora", "CiteSeer", "PubMed"]
 
 ROOT = "/content/CS_GAT_data"
+
 EPOCHS = 200
 PATIENCE = 50
+
 LR = 0.005
 WEIGHT_DECAY = 0.0005
+
 HIDDEN = 8
 HEADS = 8
 DROPOUT = 0.6
@@ -50,21 +53,29 @@ print("Seeds:", SEEDS)
 
 
 def set_seed(seed):
+
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
+
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
 
 
-# -----------------------------
-# 2. 标准 GAT 模型
-# -----------------------------
+# ============================================================
+# 2. 标准 GAT
+# ============================================================
 
 class GAT(torch.nn.Module):
 
-    def __init__(self, in_channels, hidden_channels,
-                 out_channels, heads=8, dropout=0.6):
+    def __init__(
+        self,
+        in_channels,
+        hidden_channels,
+        out_channels,
+        heads=8,
+        dropout=0.6
+    ):
 
         super().__init__()
 
@@ -94,6 +105,7 @@ class GAT(torch.nn.Module):
         )
 
         x = self.conv1(x, edge_index)
+
         x = F.elu(x)
 
         x = F.dropout(
@@ -107,18 +119,19 @@ class GAT(torch.nn.Module):
         return x
 
 
-# -----------------------------
-# 3. 训练标准 GAT
-# -----------------------------
+# ============================================================
+# 3. 训练 GAT
+# 修复：类别数从 dataset.num_classes 传入
+# ============================================================
 
-def train_gat(data, seed):
+def train_gat(data, seed, num_classes):
 
     set_seed(seed)
 
     model = GAT(
         in_channels=data.num_features,
         hidden_channels=HIDDEN,
-        out_channels=data.num_classes,
+        out_channels=num_classes,
         heads=HEADS,
         dropout=DROPOUT
     ).to(DEVICE)
@@ -134,10 +147,12 @@ def train_gat(data, seed):
     best_val = -1
     best_state = None
     patience_count = 0
+    best_epoch = 0
 
     for epoch in range(1, EPOCHS + 1):
 
         model.train()
+
         optimizer.zero_grad()
 
         logits = model(data.x, data.edge_index)
@@ -148,6 +163,7 @@ def train_gat(data, seed):
         )
 
         loss.backward()
+
         optimizer.step()
 
         model.eval()
@@ -166,10 +182,13 @@ def train_gat(data, seed):
         if val_acc > best_val:
 
             best_val = val_acc
+            best_epoch = epoch
+
             best_state = {
                 k: v.detach().cpu().clone()
                 for k, v in model.state_dict().items()
             }
+
             patience_count = 0
 
         else:
@@ -180,12 +199,14 @@ def train_gat(data, seed):
             break
 
     model.load_state_dict(best_state)
+
     model.to(DEVICE)
     model.eval()
 
     with torch.no_grad():
 
         logits = model(data.x, data.edge_index)
+
         probabilities = F.softmax(logits, dim=1)
 
         predictions = probabilities.argmax(dim=1)
@@ -202,13 +223,13 @@ def train_gat(data, seed):
         data.edge_index.cpu().numpy(),
         data.test_mask.cpu().numpy(),
         test_acc,
-        epoch
+        best_epoch
     )
 
 
-# -----------------------------
-# 4. 计算节点预测熵
-# -----------------------------
+# ============================================================
+# 4. 节点预测熵
+# ============================================================
 
 def calculate_entropy(probabilities):
 
@@ -226,9 +247,9 @@ def calculate_entropy(probabilities):
     return normalized_entropy
 
 
-# -----------------------------
-# 5. 计算 JS 散度
-# -----------------------------
+# ============================================================
+# 5. JS 散度
+# ============================================================
 
 def calculate_js(prob_u, prob_v):
 
@@ -250,21 +271,21 @@ def calculate_js(prob_u, prob_v):
 
     js = 0.5 * kl_u + 0.5 * kl_v
 
-    # 归一化到 [0, 1] 左右的范围
     return js / np.log(2.0)
 
 
-# -----------------------------
-# 6. 计算 Forman-Ricci 曲率
-# -----------------------------
+# ============================================================
+# 6. Forman-Ricci 曲率
+# ============================================================
 
 def calculate_forman_curvature(edge_index, num_nodes):
 
-    # 去掉自环，转成无向边
     edges = edge_index.T
 
+    # 去掉自环
     edges = edges[edges[:, 0] != edges[:, 1]]
 
+    # 转换为无向边
     edges = np.sort(edges, axis=1)
 
     edges = np.unique(edges, axis=0)
@@ -277,15 +298,15 @@ def calculate_forman_curvature(edge_index, num_nodes):
     u = edges[:, 0]
     v = edges[:, 1]
 
-    # 无权简单图的 Forman-Ricci 边曲率
+    # 无权简单图的 Forman-Ricci 曲率
     curvature = 4.0 - degree[u] - degree[v]
 
     return edges, curvature
 
 
-# -----------------------------
-# 7. 分析边的结构与语义关系
-# -----------------------------
+# ============================================================
+# 7. 边级别诊断分析
+# ============================================================
 
 def analyze_edges(
     probabilities,
@@ -300,7 +321,7 @@ def analyze_edges(
     # 节点预测熵
     entropy = calculate_entropy(probabilities)
 
-    # 无向边及其曲率
+    # 曲率
     edges, curvature = calculate_forman_curvature(
         edge_index,
         num_nodes
@@ -309,32 +330,35 @@ def analyze_edges(
     u = edges[:, 0]
     v = edges[:, 1]
 
-    # 每条边两端节点的平均熵
+    # 边两端平均熵
     edge_entropy = (
         entropy[u] + entropy[v]
     ) / 2.0
 
-    # 每条边两端预测分布的 JS 散度
+    # 边两端 JS 散度
     edge_js = np.array([
         calculate_js(probabilities[a], probabilities[b])
         for a, b in edges
     ])
 
-    # 两端节点的平均预测错误率
-    node_error = (predictions != labels).astype(float)
+    # 节点预测错误标记
+    node_error = (
+        predictions != labels
+    ).astype(float)
 
+    # 边两端平均错误率
     edge_error = (
         node_error[u] + node_error[v]
     ) / 2.0
 
-    # 边两端节点是否属于不同真实类别
-    different_labels = (
-        labels[u] != labels[v]
-    ).astype(float)
-
-    # 边两端节点是否至少有一个预测错误
+    # 是否至少有一个端点预测错误
     has_error = (
         (node_error[u] + node_error[v]) > 0
+    ).astype(float)
+
+    # 真实类别是否不同
+    different_labels = (
+        labels[u] != labels[v]
     ).astype(float)
 
     # 置信度修正的语义差异
@@ -344,7 +368,7 @@ def analyze_edges(
         edge_js
     )
 
-    # 曲率标准化，便于后续比较
+    # 曲率标准化
     curvature_z = (
         curvature - np.mean(curvature)
     ) / (np.std(curvature) + 1e-12)
@@ -362,7 +386,7 @@ def analyze_edges(
 
     })
 
-    # 只使用测试集节点参与错误分析
+    # 只分析至少有一个端点属于测试集的边
     test_edge_mask = (
         test_mask[u] | test_mask[v]
     )
@@ -374,14 +398,18 @@ def analyze_edges(
     return results, test_results
 
 
-# -----------------------------
-# 8. 分组统计与相关性分析
-# -----------------------------
+# ============================================================
+# 8. 统计分析
+# ============================================================
 
 def analyze_statistics(df, dataset_name, seed):
 
     print("\n" + "-" * 75)
-    print(f"Dataset: {dataset_name} | Seed: {seed}")
+
+    print(
+        f"Dataset: {dataset_name} | Seed: {seed}"
+    )
+
     print("-" * 75)
 
     print("\n[1] 边级别统计")
@@ -443,7 +471,7 @@ def analyze_statistics(df, dataset_name, seed):
 
     print(js_table.round(4))
 
-    print("\n[4] 按节点预测熵四分位分组")
+    print("\n[4] 按预测熵四分位分组")
 
     df["Entropy_group"] = pd.qcut(
         df["entropy"],
@@ -466,7 +494,6 @@ def analyze_statistics(df, dataset_name, seed):
 
     print("\n[5] 结构—语义冲突边分析")
 
-    # 结构上相对高曲率，同时语义差异较大
     high_curvature = (
         df["curvature_z"] >=
         df["curvature_z"].quantile(0.75)
@@ -521,39 +548,49 @@ def analyze_statistics(df, dataset_name, seed):
 
         print("冲突边或普通边数量不足，暂不比较。")
 
-    print("\n[6] 不同真实类别边的情况")
+    print("\n[6] 跨类别边分析")
+
+    same_class = (
+        df["different_labels"] == 0
+    )
+
+    cross_class = (
+        df["different_labels"] == 1
+    )
 
     print(
         "跨类别边比例:",
         round(df["different_labels"].mean(), 4)
     )
 
-    print(
-        "跨类别边平均错误率:",
-        round(
-            df.loc[
-                df["different_labels"] == 1,
-                "edge_error"
-            ].mean(),
-            4
+    if cross_class.sum() > 0:
+
+        print(
+            "跨类别边平均错误率:",
+            round(
+                df.loc[
+                    cross_class, "edge_error"
+                ].mean(),
+                4
+            )
         )
-    )
 
-    print(
-        "同类别边平均错误率:",
-        round(
-            df.loc[
-                df["different_labels"] == 0,
-                "edge_error"
-            ].mean(),
-            4
+    if same_class.sum() > 0:
+
+        print(
+            "同类别边平均错误率:",
+            round(
+                df.loc[
+                    same_class, "edge_error"
+                ].mean(),
+                4
+            )
         )
-    )
 
 
-# -----------------------------
-# 9. 主实验流程
-# -----------------------------
+# ============================================================
+# 9. 主实验
+# ============================================================
 
 all_summary = []
 all_edge_results = []
@@ -561,6 +598,7 @@ all_edge_results = []
 for dataset_name in DATASETS:
 
     print("\n\n")
+
     print("#" * 75)
     print("DATASET:", dataset_name)
     print("#" * 75)
@@ -572,10 +610,12 @@ for dataset_name in DATASETS:
 
     data = dataset[0]
 
+    num_classes = dataset.num_classes
+
     print("节点数:", data.num_nodes)
     print("边数:", data.num_edges)
     print("特征维度:", dataset.num_features)
-    print("类别数:", dataset.num_classes)
+    print("类别数:", num_classes)
 
     for seed in SEEDS:
 
@@ -589,12 +629,19 @@ for dataset_name in DATASETS:
             test_mask,
             test_acc,
             best_epoch
-        ) = train_gat(data, seed)
+        ) = train_gat(
+            data,
+            seed,
+            num_classes
+        )
 
         print("最佳训练轮数:", best_epoch)
-        print("Test Accuracy:", round(test_acc, 4))
 
-        # 分析所有边，同时单独提取与测试节点相连的边
+        print(
+            "Test Accuracy:",
+            round(test_acc, 4)
+        )
+
         all_edges, test_edges = analyze_edges(
             probabilities,
             predictions,
@@ -603,10 +650,10 @@ for dataset_name in DATASETS:
             test_mask
         )
 
+        print("全部边数量:", len(all_edges))
+
         print(
-            "全部边数量:",
-            len(all_edges),
-            "| 测试节点关联边数量:",
+            "测试节点关联边数量:",
             len(test_edges)
         )
 
@@ -633,9 +680,9 @@ for dataset_name in DATASETS:
         })
 
 
-# -----------------------------
+# ============================================================
 # 10. 汇总结果
-# -----------------------------
+# ============================================================
 
 summary_df = pd.DataFrame(all_summary)
 
@@ -645,13 +692,16 @@ edge_df = pd.concat(
 )
 
 print("\n\n")
+
 print("=" * 75)
 print("FINAL SUMMARY")
 print("=" * 75)
 
 print("\n[1] 每次实验结果")
 
-print(summary_df.round(4).to_string(index=False))
+print(
+    summary_df.round(4).to_string(index=False)
+)
 
 print("\n[2] 各数据集平均准确率")
 
@@ -661,7 +711,7 @@ print(
     ].agg(["mean", "std"]).round(4)
 )
 
-print("\n[3] 所有数据集的总体边级相关性")
+print("\n[3] 所有数据集总体边级相关性")
 
 for feature in [
     "curvature",
@@ -682,23 +732,29 @@ for feature in [
     )
 
 
-# -----------------------------
-# 11. 保存实验结果
-# -----------------------------
+# ============================================================
+# 11. 保存结果
+# ============================================================
+
+summary_path = "/content/CS_GAT_summary.csv"
+
+edge_path = "/content/CS_GAT_edge_diagnostics.csv"
 
 summary_df.to_csv(
-    "/content/CS_GAT_summary.csv",
+    summary_path,
     index=False
 )
 
 edge_df.to_csv(
-    "/content/CS_GAT_edge_diagnostics.csv",
+    edge_path,
     index=False
 )
 
-print("\n实验完成！")
-print("结果文件：")
-print("/content/CS_GAT_summary.csv")
-print("/content/CS_GAT_edge_diagnostics.csv")
+print("\n实验全部完成！")
 
-print("\n可以在 Colab 左侧文件栏中下载这两个 CSV 文件。")
+print("结果文件：")
+print(summary_path)
+print(edge_path)
+
+print("\n可以从 Colab 左侧文件栏下载 CSV 文件。")
+
