@@ -1,117 +1,443 @@
 
 # ============================================================
-# Neighbor Conflict Diagnostic Experiment for GAT
+# ATG-inspired Local Geometric Cost Diagnostic Experiment
 # Datasets: Cora / CiteSeer / PubMed
-# Seeds: 25, 66, 147
+# Platform: Google Colab
 #
-# Purpose:
-# 1. Measure disagreement among neighbor predictions.
-# 2. Measure disagreement between center and neighbor predictions.
-# 3. Test whether neighbor probability fusion helps or hurts.
+# Experiments:
+# 1. Local feature similarity
+# 2. Effective dimension
+# 3. Projected convex-hull perimeter
+# 4. ATG-inspired geometric cost
+# 5. Local homophily
+# 6. GCN classification correctness correlation
+# 7. Statistical analysis and visualization
 #
+# Note:
+# This is an exploratory graph adaptation, NOT a theorem
+# or a direct implementation of the original ATG framework.
 # ============================================================
 
 import os
-import copy
-import random
-import zipfile
+import sys
+import time
 import warnings
+import subprocess
 
 warnings.filterwarnings("ignore")
 
+# -------------------------------
+# 1. Install dependencies
+# -------------------------------
+
+print("=" * 70)
+print("ATG GEOMETRIC COST DIAGNOSTIC EXPERIMENT")
+print("=" * 70)
+
+subprocess.check_call([
+    sys.executable, "-m", "pip", "install", "-q",
+    "torch_geometric", "scipy", "pandas",
+    "matplotlib", "scikit-learn"
+])
+
 import numpy as np
 import pandas as pd
+import matplotlib.pyplot as plt
+
 import torch
 import torch.nn.functional as F
 
-from scipy.stats import spearmanr
+from scipy.spatial import ConvexHull, QhullError
+from scipy.stats import spearmanr, pearsonr
+
 from torch_geometric.datasets import Planetoid
-from torch_geometric.nn import GATConv
+from torch_geometric.nn import GCNConv
 from torch_geometric.utils import to_undirected, remove_self_loops
 
+# -------------------------------
+# 2. Configuration
+# -------------------------------
 
-# ============================================================
-# 1. Configuration
-# ============================================================
+SEEDS = [25, 66, 147, 596, 888]
 
 DATASETS = ["Cora", "CiteSeer", "PubMed"]
-SEEDS = [25, 66, 147]
 
-HIDDEN = 8
-HEADS = 8
-DROPOUT = 0.6
-LR = 0.005
-WEIGHT_DECAY = 0.0005
+HIDDEN_CHANNELS = 64
+DROPOUT = 0.5
+LR = 0.01
+WEIGHT_DECAY = 5e-4
 
-MAX_EPOCHS = 500
-PATIENCE = 100
+MAX_EPOCHS = 300
+PATIENCE = 50
 
-FUSION_LAMBDAS = [0.25, 0.50, 0.75]
+ROOT = "/content/ATG_experiment"
+os.makedirs(ROOT, exist_ok=True)
 
-OUTPUT_DIR = "/content/Neighbor_Conflict_Results"
-os.makedirs(OUTPUT_DIR, exist_ok=True)
+DEVICE = torch.device(
+    "cuda" if torch.cuda.is_available() else "cpu"
+)
 
-DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-
-print("=" * 70)
-print("NEIGHBOR CONFLICT DIAGNOSTIC EXPERIMENT")
 print("Device:", DEVICE)
-print("Datasets:", DATASETS)
 print("Seeds:", SEEDS)
-print("=" * 70)
+print("Datasets:", DATASETS)
+print("Output directory:", ROOT)
 
 
-# ============================================================
-# 2. Reproducibility
-# ============================================================
+# -------------------------------
+# 3. Load datasets
+# -------------------------------
 
-def set_seed(seed):
-    random.seed(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
+def load_dataset(name):
+    dataset = Planetoid(
+        root=f"/content/Planetoid/{name}",
+        name=name
+    )
 
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(seed)
+    data = dataset[0]
+
+    edge_index = to_undirected(
+        data.edge_index,
+        num_nodes=data.num_nodes
+    )
+
+    edge_index, _ = remove_self_loops(edge_index)
+
+    data.edge_index = edge_index
+
+    return dataset, data
 
 
-# ============================================================
-# 3. GAT Model
-# ============================================================
+# -------------------------------
+# 4. Global PCA projection
+# -------------------------------
 
-class GAT(torch.nn.Module):
+def global_pca_projection(x):
+    """
+    Project all node features into 2D using global PCA.
 
-    def __init__(self, num_features, num_classes):
+    The projection is calculated from node features only.
+    Labels are never used.
+    """
+
+    x = x.detach().cpu().numpy().astype(np.float64)
+
+    x_centered = x - x.mean(axis=0, keepdims=True)
+
+    # SVD-based PCA
+    U, S, Vt = np.linalg.svd(
+        x_centered,
+        full_matrices=False
+    )
+
+    components = Vt[:2].T
+
+    z = x_centered @ components
+
+    # Normalize coordinates to avoid numerical scale issues
+    scale = np.std(z, axis=0)
+    scale[scale < 1e-12] = 1.0
+
+    z = z / scale
+
+    return z
+
+
+# -------------------------------
+# 5. Calculate convex hull perimeter
+# -------------------------------
+
+def convex_hull_perimeter(points):
+    """
+    Convex hull perimeter.
+
+    For fewer than 3 points, use twice the
+    distance between the two most distant points.
+    """
+
+    points = np.asarray(points, dtype=np.float64)
+
+    if len(points) <= 1:
+        return 0.0
+
+    # Remove duplicate points
+    points = np.unique(points, axis=0)
+
+    if len(points) <= 1:
+        return 0.0
+
+    if len(points) == 2:
+        return 2.0 * np.linalg.norm(
+            points[0] - points[1]
+        )
+
+    try:
+        hull = ConvexHull(points)
+        return float(hull.area)
+
+    except QhullError:
+        # Degenerate or collinear points
+        distances = np.linalg.norm(
+            points[:, None, :] - points[None, :, :],
+            axis=2
+        )
+
+        return float(2.0 * distances.max())
+
+
+# -------------------------------
+# 6. Effective dimension
+# -------------------------------
+
+def calculate_effective_dimension(features):
+    """
+    Entropy-based effective rank.
+
+    deff = exp(-sum(q_r * ln(q_r)))
+
+    q_r = lambda_r / sum(lambda)
+    """
+
+    features = np.asarray(
+        features, dtype=np.float64
+    )
+
+    if features.shape[0] <= 1:
+        return 1.0
+
+    centered = features - features.mean(
+        axis=0, keepdims=True
+    )
+
+    covariance = (
+        centered.T @ centered
+    ) / features.shape[0]
+
+    eigenvalues = np.linalg.eigvalsh(covariance)
+
+    eigenvalues = np.maximum(eigenvalues, 0.0)
+
+    total = eigenvalues.sum()
+
+    if total < 1e-12:
+        return 1.0
+
+    q = eigenvalues / total
+
+    q = q[q > 1e-12]
+
+    entropy = -np.sum(q * np.log(q))
+
+    return float(np.exp(entropy))
+
+
+# -------------------------------
+# 7. Neighbor similarity
+# -------------------------------
+
+def calculate_neighbor_similarity(features):
+    """
+    Mean pairwise cosine similarity.
+    """
+
+    features = np.asarray(
+        features, dtype=np.float64
+    )
+
+    k = len(features)
+
+    if k < 2:
+        return np.nan
+
+    norms = np.linalg.norm(
+        features, axis=1, keepdims=True
+    )
+
+    normalized = features / np.maximum(
+        norms, 1e-12
+    )
+
+    similarity = normalized @ normalized.T
+
+    upper = similarity[
+        np.triu_indices(k, k=1)
+    ]
+
+    return float(upper.mean())
+
+
+# -------------------------------
+# 8. Calculate local homophily
+# -------------------------------
+
+def calculate_local_homophily(
+    node_id, neighbors, labels
+):
+    """
+    Fraction of neighbors sharing the
+    central node's class.
+
+    Used ONLY for post-hoc analysis.
+    Never used to construct geometric cost.
+    """
+
+    if len(neighbors) == 0:
+        return np.nan
+
+    node_label = labels[node_id]
+
+    neighbor_labels = labels[neighbors]
+
+    return float(
+        np.mean(neighbor_labels == node_label)
+    )
+
+
+# -------------------------------
+# 9. Construct adjacency list
+# -------------------------------
+
+def build_neighbors(edge_index, num_nodes):
+
+    edge_index = edge_index.cpu().numpy()
+
+    neighbors = [
+        set() for _ in range(num_nodes)
+    ]
+
+    for src, dst in zip(
+        edge_index[0], edge_index[1]
+    ):
+        if src != dst:
+            neighbors[src].add(dst)
+
+    return [
+        np.array(sorted(list(v)), dtype=np.int64)
+        for v in neighbors
+    ]
+
+
+# -------------------------------
+# 10. Local geometric diagnostics
+# -------------------------------
+
+def calculate_all_diagnostics(data):
+
+    print("\nCalculating local geometric diagnostics...")
+
+    x = data.x.cpu().numpy().astype(np.float64)
+
+    labels = data.y.cpu().numpy()
+
+    n = data.num_nodes
+
+    neighbors = build_neighbors(
+        data.edge_index, n
+    )
+
+    # Global feature-based 2D projection
+    z = global_pca_projection(data.x)
+
+    records = []
+
+    for i in range(n):
+
+        nbrs = neighbors[i]
+
+        degree = len(nbrs)
+
+        if degree == 0:
+
+            records.append({
+                "node": i,
+                "degree": 0,
+                "similarity": np.nan,
+                "effective_dim": 1.0,
+                "perimeter": 0.0,
+                "geometric_cost": 0.0,
+                "homophily": np.nan
+            })
+
+            continue
+
+        neighbor_features = x[nbrs]
+
+        # A. Neighbor feature similarity
+        similarity = calculate_neighbor_similarity(
+            neighbor_features
+        )
+
+        # B. Effective dimension
+        effective_dim = calculate_effective_dimension(
+            neighbor_features
+        )
+
+        # C. Convex hull perimeter
+        perimeter = convex_hull_perimeter(
+            z[nbrs]
+        )
+
+        # D. ATG-inspired geometric cost
+        geometric_cost = (
+            perimeter / 2.0
+        ) * np.log2(
+            max(effective_dim, 1.0)
+        )
+
+        # E. Local homophily (post-hoc only)
+        homophily = calculate_local_homophily(
+            i, nbrs, labels
+        )
+
+        records.append({
+            "node": i,
+            "degree": degree,
+            "similarity": similarity,
+            "effective_dim": effective_dim,
+            "perimeter": perimeter,
+            "geometric_cost": geometric_cost,
+            "homophily": homophily
+        })
+
+    df = pd.DataFrame(records)
+
+    return df, neighbors
+
+
+# -------------------------------
+# 11. Simple GCN baseline
+# -------------------------------
+
+class GCN(torch.nn.Module):
+
+    def __init__(
+        self,
+        in_channels,
+        hidden_channels,
+        out_channels,
+        dropout
+    ):
+
         super().__init__()
 
-        self.conv1 = GATConv(
-            num_features,
-            HIDDEN,
-            heads=HEADS,
-            dropout=DROPOUT
+        self.conv1 = GCNConv(
+            in_channels, hidden_channels
         )
 
-        self.conv2 = GATConv(
-            HIDDEN * HEADS,
-            num_classes,
-            heads=1,
-            concat=False,
-            dropout=DROPOUT
+        self.conv2 = GCNConv(
+            hidden_channels, out_channels
         )
+
+        self.dropout = dropout
 
     def forward(self, x, edge_index):
 
-        x = F.dropout(
-            x,
-            p=DROPOUT,
-            training=self.training
-        )
-
         x = self.conv1(x, edge_index)
-        x = F.elu(x)
+
+        x = F.relu(x)
 
         x = F.dropout(
             x,
-            p=DROPOUT,
+            p=self.dropout,
             training=self.training
         )
 
@@ -120,141 +446,26 @@ class GAT(torch.nn.Module):
         return x
 
 
-# ============================================================
-# 4. Entropy and JS Divergence
-# ============================================================
+# -------------------------------
+# 12. Train GCN
+# -------------------------------
 
-def entropy(prob):
-    prob = prob.clamp(min=1e-12)
-    return -(prob * prob.log()).sum(dim=-1)
+def train_gcn(data, seed):
 
+    torch.manual_seed(seed)
+    np.random.seed(seed)
 
-def normalized_entropy(prob):
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
 
-    num_classes = prob.size(-1)
-
-    if num_classes <= 1:
-        return torch.zeros(prob.size(0), device=prob.device)
-
-    return entropy(prob) / np.log(num_classes)
-
-
-def js_divergence(p, q):
-
-    p = p.clamp(min=1e-12)
-    q = q.clamp(min=1e-12)
-
-    m = 0.5 * (p + q)
-
-    js = (
-        entropy(m)
-        - 0.5 * entropy(p)
-        - 0.5 * entropy(q)
-    )
-
-    return (js / np.log(2)).clamp(min=0.0, max=1.0)
-
-
-# ============================================================
-# 5. Neighborhood Prediction Statistics
-#    All diagnostic calculations are performed on CPU.
-# ============================================================
-
-@torch.no_grad()
-def calculate_neighbor_statistics(prob, edge_index):
-
-    prob = prob.detach().cpu()
-    edge_index = edge_index.detach().cpu()
-
-    num_nodes = prob.size(0)
-    num_classes = prob.size(1)
-
-    src = edge_index[0]
-    dst = edge_index[1]
-
-    neighbor_prob_sum = torch.zeros(
-        (num_nodes, num_classes),
-        dtype=prob.dtype
-    )
-
-    neighbor_prob_sum.index_add_(
-        0,
-        dst,
-        prob[src]
-    )
-
-    degree = torch.zeros(num_nodes)
-
-    degree.index_add_(
-        0,
-        dst,
-        torch.ones(dst.size(0))
-    )
-
-    safe_degree = degree.clamp(min=1.0)
-
-    neighbor_mean_prob = (
-        neighbor_prob_sum / safe_degree.unsqueeze(-1)
-    )
-
-    # 1. Node entropy
-    node_entropy = normalized_entropy(prob)
-
-    # 2. Mean neighbor entropy
-    neighbor_entropy_sum = torch.zeros(num_nodes)
-
-    neighbor_entropy_sum.index_add_(
-        0,
-        dst,
-        node_entropy[src]
-    )
-
-    mean_neighbor_entropy = (
-        neighbor_entropy_sum / safe_degree
-    )
-
-    # 3. Generalized JS disagreement among neighbors
-    neighbor_mean_entropy = normalized_entropy(
-        neighbor_mean_prob
-    )
-
-    neighbor_disagreement = (
-        neighbor_mean_entropy - mean_neighbor_entropy
-    ).clamp(min=0.0, max=1.0)
-
-    # 4. Center-neighbor JS divergence
-    center_neighbor_js = js_divergence(
-        prob,
-        neighbor_mean_prob
-    )
-
-    valid_neighbor = degree > 0
-
-    neighbor_disagreement[~valid_neighbor] = 0.0
-    center_neighbor_js[~valid_neighbor] = 0.0
-
-    return {
-        "degree": degree,
-        "neighbor_mean_prob": neighbor_mean_prob,
-        "mean_neighbor_entropy": mean_neighbor_entropy,
-        "neighbor_disagreement": neighbor_disagreement,
-        "center_neighbor_js": center_neighbor_js,
-        "valid_neighbor": valid_neighbor
-    }
-
-
-# ============================================================
-# 6. Train One GAT
-# ============================================================
-
-def train_gat(data, seed):
-
-    set_seed(seed)
-
-    model = GAT(
+    model = GCN(
         data.num_features,
-        int(data.y.max().item()) + 1
+        HIDDEN_CHANNELS,
+        int(data.y.max().item()) + 1,
+        DROPOUT
     ).to(DEVICE)
+
+    data_device = data.to(DEVICE)
 
     optimizer = torch.optim.Adam(
         model.parameters(),
@@ -262,611 +473,529 @@ def train_gat(data, seed):
         weight_decay=WEIGHT_DECAY
     )
 
-    x = data.x.to(DEVICE)
-    edge_index = data.edge_index.to(DEVICE)
-    y = data.y.to(DEVICE)
-
-    train_mask = data.train_mask.to(DEVICE)
-    val_mask = data.val_mask.to(DEVICE)
-    test_mask = data.test_mask.to(DEVICE)
-
-    best_val_acc = -1.0
-    best_epoch = 0
+    best_val = -1.0
+    best_test = 0.0
     best_state = None
+
+    best_epoch = 0
     patience_counter = 0
 
     for epoch in range(1, MAX_EPOCHS + 1):
 
         model.train()
+
         optimizer.zero_grad()
 
-        logits = model(x, edge_index)
+        out = model(
+            data_device.x,
+            data_device.edge_index
+        )
 
         loss = F.cross_entropy(
-            logits[train_mask],
-            y[train_mask]
+            out[data_device.train_mask],
+            data_device.y[data_device.train_mask]
         )
 
         loss.backward()
+
         optimizer.step()
 
         model.eval()
 
         with torch.no_grad():
 
-            val_logits = model(x, edge_index)
+            out = model(
+                data_device.x,
+                data_device.edge_index
+            )
 
-            val_pred = val_logits[val_mask].argmax(dim=1)
+            pred = out.argmax(dim=1)
 
             val_acc = (
-                val_pred == y[val_mask]
+                pred[data_device.val_mask]
+                == data_device.y[data_device.val_mask]
             ).float().mean().item()
 
-        if val_acc > best_val_acc:
+            test_acc = (
+                pred[data_device.test_mask]
+                == data_device.y[data_device.test_mask]
+            ).float().mean().item()
 
-            best_val_acc = val_acc
+        if val_acc > best_val:
+
+            best_val = val_acc
+
+            best_test = test_acc
+
             best_epoch = epoch
 
-            best_state = copy.deepcopy(
-                model.state_dict()
-            )
+            best_state = {
+                k: v.detach().cpu().clone()
+                for k, v in model.state_dict().items()
+            }
 
             patience_counter = 0
 
         else:
+
             patience_counter += 1
 
         if patience_counter >= PATIENCE:
             break
 
-    if best_state is None:
-        raise RuntimeError("GAT training failed: no valid model state.")
-
     model.load_state_dict(best_state)
+
+    model = model.to(DEVICE)
+
     model.eval()
 
     with torch.no_grad():
 
-        logits = model(x, edge_index)
-        prob = F.softmax(logits, dim=-1)
+        logits = model(
+            data_device.x,
+            data_device.edge_index
+        )
 
-        pred = prob.argmax(dim=-1)
+        predictions = logits.argmax(dim=1)
 
-        test_acc = (
-            pred[test_mask] == y[test_mask]
-        ).float().mean().item()
+        correct = (
+            predictions == data_device.y
+        ).cpu().numpy().astype(float)
 
-    # Return CPU tensors for all subsequent diagnostics.
-    return {
-        "model": model,
-        "prob": prob.detach().cpu(),
-        "pred": pred.detach().cpu(),
-        "test_acc": test_acc,
-        "best_epoch": best_epoch
+    test_mask = data.test_mask.cpu().numpy()
+
+    test_correct = correct[test_mask]
+
+    result = {
+        "seed": seed,
+        "best_val_acc": best_val,
+        "test_acc": float(test_correct.mean()),
+        "best_epoch": best_epoch,
+        "correctness": correct
     }
 
+    return result
 
-# ============================================================
-# 7. Evaluate Probability Fusion
-# ============================================================
 
-def evaluate_fusion(
-    center_prob,
-    neighbor_prob,
-    true_labels,
-    lambdas
-):
+# -------------------------------
+# 13. Statistical correlations
+# -------------------------------
 
-    center_pred = center_prob.argmax(dim=1)
+def safe_correlation(x, y):
 
-    center_correct = (
-        center_pred == true_labels
+    x = np.asarray(x)
+    y = np.asarray(y)
+
+    valid = (
+        np.isfinite(x) &
+        np.isfinite(y)
     )
 
-    results = []
+    x = x[valid]
+    y = y[valid]
 
-    for lam in lambdas:
-
-        fused_prob = (
-            (1.0 - lam) * center_prob
-            + lam * neighbor_prob
-        )
-
-        fused_pred = fused_prob.argmax(dim=1)
-
-        fused_correct = (
-            fused_pred == true_labels
-        )
-
-        improved = (
-            (~center_correct) & fused_correct
-        )
-
-        harmed = (
-            center_correct & (~fused_correct)
-        )
-
-        unchanged_correct = (
-            center_correct & fused_correct
-        )
-
-        unchanged_wrong = (
-            (~center_correct) & (~fused_correct)
-        )
-
-        results.append({
-
-            "lambda": lam,
-
-            "fusion_accuracy": fused_correct.float().mean().item(),
-
-            "center_accuracy": center_correct.float().mean().item(),
-
-            "improved_count": int(improved.sum().item()),
-
-            "harmed_count": int(harmed.sum().item()),
-
-            "unchanged_correct_count": int(
-                unchanged_correct.sum().item()
-            ),
-
-            "unchanged_wrong_count": int(
-                unchanged_wrong.sum().item()
-            )
-        })
-
-    return results
-
-
-# ============================================================
-# 8. Safe Spearman Correlation
-# ============================================================
-
-def safe_spearman(a, b):
-
-    a = np.asarray(a)
-    b = np.asarray(b)
-
-    if len(a) < 3:
+    if len(x) < 3:
         return np.nan, np.nan
 
-    if len(a) != len(b):
-        raise ValueError("Spearman inputs have different lengths.")
-
-    if np.std(a) == 0 or np.std(b) == 0:
+    if np.std(x) < 1e-12 or np.std(y) < 1e-12:
         return np.nan, np.nan
 
-    rho, p_value = spearmanr(a, b)
+    result = spearmanr(x, y)
 
-    return float(rho), float(p_value)
+    return float(result.statistic), float(result.pvalue)
 
 
-# ============================================================
-# 9. Main Experiment
-# ============================================================
+# -------------------------------
+# 14. Visualization
+# -------------------------------
 
-node_records = []
-correlation_records = []
-quartile_records = []
-fusion_records = []
-accuracy_records = []
+def plot_diagnostics(df, dataset_name):
 
-for dataset_name in DATASETS:
+    columns = [
+        "geometric_cost",
+        "effective_dim",
+        "perimeter",
+        "similarity",
+        "homophily"
+    ]
 
-    print("\n" + "=" * 70)
-    print("DATASET:", dataset_name)
-    print("=" * 70)
-
-    dataset = Planetoid(
-        root=f"/content/CS_GAT_data/{dataset_name}",
-        name=dataset_name
+    fig, axes = plt.subplots(
+        2, 3, figsize=(16, 9)
     )
 
-    data = dataset[0]
+    axes = axes.flatten()
 
-    # Make graph undirected and remove self-loops.
-    edge_index = to_undirected(data.edge_index)
+    for idx, col in enumerate(columns):
 
-    edge_index, _ = remove_self_loops(edge_index)
+        values = df[col].dropna()
 
-    data.edge_index = edge_index
+        axes[idx].hist(
+            values,
+            bins=35,
+            edgecolor="black",
+            alpha=0.8
+        )
 
-    print(
-        "Nodes:", data.num_nodes,
-        "| Features:", data.num_features,
-        "| Classes:", dataset.num_classes,
-        "| Edges:", data.edge_index.size(1) // 2
+        axes[idx].set_title(
+            f"{col} distribution"
+        )
+
+        axes[idx].set_xlabel(col)
+
+        axes[idx].set_ylabel("Node count")
+
+    axes[5].scatter(
+        df["geometric_cost"],
+        df["homophily"],
+        alpha=0.35,
+        s=12
     )
 
-    for seed in SEEDS:
+    axes[5].set_xlabel("Geometric cost")
 
-        print("\nSeed:", seed)
+    axes[5].set_ylabel("Local homophily")
 
-        result = train_gat(data, seed)
+    axes[5].set_title(
+        "Geometric cost vs homophily"
+    )
 
-        # All tensors below are on CPU.
-        prob = result["prob"]
-        pred = result["pred"]
+    plt.suptitle(
+        f"{dataset_name} - ATG Diagnostic",
+        fontsize=15
+    )
 
-        y = data.y.cpu()
-        test_mask = data.test_mask.cpu()
-
-        test_indices = torch.where(test_mask)[0]
-
-        test_prob = prob[test_mask]
-        test_pred = pred[test_mask]
-        test_y = y[test_mask]
-
-        own_correct = (
-            test_pred == test_y
-        )
-
-        own_error = (
-            ~own_correct
-        ).float()
-
-        # Neighborhood statistics.
-        stats = calculate_neighbor_statistics(
-            prob,
-            data.edge_index
-        )
-
-        neighbor_prob = (
-            stats["neighbor_mean_prob"][test_mask]
-        )
-
-        valid_neighbor = (
-            stats["valid_neighbor"][test_mask]
-        )
-
-        neighbor_pred = neighbor_prob.argmax(dim=1)
-
-        neighbor_correct = (
-            neighbor_pred == test_y
-        )
-
-        # Select test nodes with at least one neighbor.
-        valid_indices = torch.where(valid_neighbor)[0]
-
-        if len(valid_indices) == 0:
-            print("No valid test nodes with neighbors.")
-            continue
-
-        # Extract test-node statistics.
-        test_entropy = normalized_entropy(test_prob)
-
-        test_neighbor_entropy = (
-            stats["mean_neighbor_entropy"][test_mask]
-        )
-
-        test_disagreement = (
-            stats["neighbor_disagreement"][test_mask]
-        )
-
-        test_center_neighbor_js = (
-            stats["center_neighbor_js"][test_mask]
-        )
-
-        test_degree = (
-            stats["degree"][test_mask]
-        )
-
-        # Only evaluate nodes with neighbors.
-        idx = valid_indices
-
-        e = own_error[idx]
-        d = test_disagreement[idx]
-        cjs = test_center_neighbor_js[idx]
-
-        # IMPORTANT FIX:
-        # ent and nent are indexed only once here.
-        ent = test_entropy[idx]
-        nent = test_neighbor_entropy[idx]
-
-        # Correlations with node classification errors.
-        correlation_features = [
-
-            ("neighbor_disagreement", d),
-
-            ("center_neighbor_js", cjs),
-
-            # FIXED: use ent directly, NOT ent[idx].
-            ("center_entropy", ent),
-
-            ("mean_neighbor_entropy", nent)
-        ]
-
-        for feature_name, values in correlation_features:
-
-            rho, p_value = safe_spearman(
-                values.numpy(),
-                e.numpy()
-            )
-
-            correlation_records.append({
-
-                "dataset": dataset_name,
-                "seed": seed,
-                "feature": feature_name,
-
-                "spearman_rho": rho,
-                "p_value": p_value,
-
-                "sample_size": len(idx)
-            })
-
-        # Save node-level records.
-        for local_i, global_i in enumerate(test_indices.tolist()):
-
-            node_records.append({
-
-                "dataset": dataset_name,
-                "seed": seed,
-                "node_id": int(global_i),
-
-                "true_label": int(y[global_i].item()),
-
-                "predicted_label": int(
-                    pred[global_i].item()
-                ),
-
-                "own_correct": int(
-                    own_correct[local_i].item()
-                ),
-
-                "own_error": int(
-                    own_error[local_i].item()
-                ),
-
-                "center_entropy": float(
-                    test_entropy[local_i].item()
-                ),
-
-                "mean_neighbor_entropy": float(
-                    test_neighbor_entropy[local_i].item()
-                ),
-
-                "neighbor_disagreement": float(
-                    test_disagreement[local_i].item()
-                ),
-
-                "center_neighbor_js": float(
-                    test_center_neighbor_js[local_i].item()
-                ),
-
-                "degree": int(
-                    test_degree[local_i].item()
-                ),
-
-                "neighbor_only_correct": int(
-                    neighbor_correct[local_i].item()
-                ),
-
-                "has_neighbor": int(
-                    valid_neighbor[local_i].item()
-                )
-            })
-
-        # Disagreement quartiles.
-        disagreement_np = d.numpy()
-        error_np = e.numpy()
-
-        quartile = pd.qcut(
-            pd.Series(disagreement_np).rank(method="first"),
-            q=4,
-            labels=["Q1_low", "Q2", "Q3", "Q4_high"]
-        )
-
-        quartile_df = pd.DataFrame({
-
-            "group": quartile,
-            "error": error_np
-        })
-
-        for group_name, group in quartile_df.groupby(
-            "group",
-            observed=False
-        ):
-
-            quartile_records.append({
-
-                "dataset": dataset_name,
-                "seed": seed,
-
-                "disagreement_group": str(group_name),
-
-                "mean_error_rate": (
-                    group["error"].mean()
-                    if len(group) > 0 else np.nan
-                ),
-
-                "count": len(group)
-            })
-
-        # Fusion experiment.
-        fusion_results = evaluate_fusion(
-            test_prob[idx],
-            neighbor_prob[idx],
-            test_y[idx],
-            FUSION_LAMBDAS
-        )
-
-        for item in fusion_results:
-
-            fusion_records.append({
-
-                "dataset": dataset_name,
-                "seed": seed,
-                **item
-            })
-
-        # Dataset baseline.
-        accuracy_records.append({
-
-            "dataset": dataset_name,
-            "seed": seed,
-
-            "test_accuracy": result["test_acc"],
-
-            "best_epoch": result["best_epoch"],
-
-            "test_nodes": int(test_mask.sum().item()),
-
-            "valid_test_nodes": len(idx)
-        })
-
-        print("Best epoch:", result["best_epoch"])
-
-        print(
-            "Test accuracy:",
-            round(result["test_acc"], 4)
-        )
-
-        print(
-            "Neighbor disagreement/error correlation:",
-            correlation_records[-4]["spearman_rho"]
-        )
-
-        print(
-            "Center-neighbor JS/error correlation:",
-            correlation_records[-3]["spearman_rho"]
-        )
-
-        print("Fusion results:")
-
-        for item in fusion_results:
-
-            print(
-                "  lambda =", item["lambda"],
-                "| fusion acc =", round(
-                    item["fusion_accuracy"], 4
-                ),
-                "| improved =", item["improved_count"],
-                "| harmed =", item["harmed_count"]
-            )
-
-
-# ============================================================
-# 10. Save Results
-# ============================================================
-
-node_df = pd.DataFrame(node_records)
-corr_df = pd.DataFrame(correlation_records)
-quartile_result_df = pd.DataFrame(quartile_records)
-fusion_df = pd.DataFrame(fusion_records)
-accuracy_df = pd.DataFrame(accuracy_records)
-
-files_to_save = {
-
-    "node_level_results.csv": node_df,
-
-    "correlation_results.csv": corr_df,
-
-    "disagreement_quartile_results.csv": quartile_result_df,
-
-    "fusion_results.csv": fusion_df,
-
-    "gat_accuracy_results.csv": accuracy_df
-}
-
-for filename, df in files_to_save.items():
+    plt.tight_layout()
 
     path = os.path.join(
-        OUTPUT_DIR,
-        filename
+        ROOT,
+        f"{dataset_name}_diagnostics.png"
     )
 
-    df.to_csv(
+    plt.savefig(
         path,
-        index=False,
-        encoding="utf-8-sig"
+        dpi=200,
+        bbox_inches="tight"
     )
+
+    plt.show()
 
     print("Saved:", path)
 
 
-# ============================================================
-# 11. Summary Tables
-# ============================================================
+def plot_correctness(df, dataset_name):
 
-print("\n" + "=" * 70)
-print("FINAL SUMMARY")
+    valid = df[
+        np.isfinite(df["geometric_cost"]) &
+        np.isfinite(df["correctness"])
+    ].copy()
+
+    if len(valid) < 10:
+        return
+
+    # Divide nodes into five cost groups
+    valid["cost_group"] = pd.qcut(
+        valid["geometric_cost"],
+        q=5,
+        duplicates="drop"
+    )
+
+    grouped = valid.groupby(
+        "cost_group",
+        observed=True
+    )["correctness"].mean()
+
+    plt.figure(figsize=(9, 5))
+
+    plt.bar(
+        range(len(grouped)),
+        grouped.values,
+        edgecolor="black"
+    )
+
+    plt.xticks(
+        range(len(grouped)),
+        [str(x) for x in grouped.index],
+        rotation=25,
+        ha="right"
+    )
+
+    plt.ylabel("Classification correctness rate")
+
+    plt.xlabel("Geometric cost groups")
+
+    plt.title(
+        f"{dataset_name}: Cost vs Classification Correctness"
+    )
+
+    plt.tight_layout()
+
+    path = os.path.join(
+        ROOT,
+        f"{dataset_name}_correctness.png"
+    )
+
+    plt.savefig(path, dpi=200)
+
+    plt.show()
+
+    print("Saved:", path)
+
+
+# -------------------------------
+# 15. Main experiment
+# -------------------------------
+
+all_summary = []
+
+all_correlations = []
+
+all_node_results = []
+
+for dataset_name in DATASETS:
+
+    print("\n")
+    print("#" * 70)
+    print("DATASET:", dataset_name)
+    print("#" * 70)
+
+    dataset, data = load_dataset(dataset_name)
+
+    print("Nodes:", data.num_nodes)
+    print("Features:", data.num_features)
+    print("Classes:", dataset.num_classes)
+    print("Edges:", data.edge_index.size(1))
+
+    # Step 1: Geometric diagnostics
+    df, neighbors = calculate_all_diagnostics(data)
+
+    print("\nGeometric statistics:")
+
+    print(
+        df[
+            [
+                "degree",
+                "similarity",
+                "effective_dim",
+                "perimeter",
+                "geometric_cost",
+                "homophily"
+            ]
+        ].describe().round(4)
+    )
+
+    # Step 2: GCN classification
+    print("\nTraining GCN baseline...")
+
+    seed_results = []
+
+    for seed in SEEDS:
+
+        start = time.time()
+
+        result = train_gcn(data, seed)
+
+        seed_results.append(result)
+
+        elapsed = time.time() - start
+
+        print(
+            f"Seed {seed}: "
+            f"Val={result['best_val_acc']:.4f}, "
+            f"Test={result['test_acc']:.4f}, "
+            f"Epoch={result['best_epoch']}, "
+            f"Time={elapsed:.1f}s"
+        )
+
+    # Step 3: Aggregate node correctness
+    correctness_matrix = np.stack([
+        r["correctness"]
+        for r in seed_results
+    ])
+
+    df["correctness"] = correctness_matrix.mean(
+        axis=0
+    )
+
+    # Step 4: Correlation analysis
+    print("\nCorrelation analysis:")
+
+    metric_names = [
+        "geometric_cost",
+        "effective_dim",
+        "perimeter",
+        "similarity"
+    ]
+
+    for metric in metric_names:
+
+        rho, p = safe_correlation(
+            df[metric],
+            df["homophily"]
+        )
+
+        rho_acc, p_acc = safe_correlation(
+            df[metric],
+            df["correctness"]
+        )
+
+        print(
+            f"{metric:20s} | "
+            f"Homophily rho={rho:.4f}, p={p:.5g} | "
+            f"Correctness rho={rho_acc:.4f}, "
+            f"p={p_acc:.5g}"
+        )
+
+        all_correlations.append({
+            "dataset": dataset_name,
+            "metric": metric,
+            "homophily_spearman": rho,
+            "homophily_p": p,
+            "correctness_spearman": rho_acc,
+            "correctness_p": p_acc
+        })
+
+    # Step 5: GCN results
+    test_scores = [
+        r["test_acc"] for r in seed_results
+    ]
+
+    val_scores = [
+        r["best_val_acc"] for r in seed_results
+    ]
+
+    print("\nGCN results:")
+
+    print(
+        f"Test Accuracy: "
+        f"{np.mean(test_scores):.4f} "
+        f"+/- {np.std(test_scores, ddof=1):.4f}"
+    )
+
+    print(
+        f"Validation Accuracy: "
+        f"{np.mean(val_scores):.4f} "
+        f"+/- {np.std(val_scores, ddof=1):.4f}"
+    )
+
+    # Step 6: Visualizations
+    plot_diagnostics(df, dataset_name)
+
+    plot_correctness(df, dataset_name)
+
+    # Step 7: Save results
+    csv_path = os.path.join(
+        ROOT,
+        f"{dataset_name}_node_diagnostics.csv"
+    )
+
+    df.to_csv(
+        csv_path,
+        index=False
+    )
+
+    print("Saved:", csv_path)
+
+    all_node_results.append(df.assign(
+        dataset=dataset_name
+    ))
+
+    all_summary.append({
+        "dataset": dataset_name,
+        "nodes": data.num_nodes,
+        "features": data.num_features,
+        "classes": dataset.num_classes,
+        "mean_geometric_cost": df[
+            "geometric_cost"
+        ].mean(),
+        "std_geometric_cost": df[
+            "geometric_cost"
+        ].std(),
+        "mean_effective_dim": df[
+            "effective_dim"
+        ].mean(),
+        "mean_perimeter": df[
+            "perimeter"
+        ].mean(),
+        "mean_similarity": df[
+            "similarity"
+        ].mean(),
+        "mean_homophily": df[
+            "homophily"
+        ].mean(),
+        "test_acc_mean": np.mean(test_scores),
+        "test_acc_std": np.std(
+            test_scores, ddof=1
+        )
+    })
+
+
+# -------------------------------
+# 16. Export overall results
+# -------------------------------
+
+summary_df = pd.DataFrame(all_summary)
+
+correlation_df = pd.DataFrame(all_correlations)
+
+node_df = pd.concat(
+    all_node_results,
+    ignore_index=True
+)
+
+summary_path = os.path.join(
+    ROOT, "ATG_summary.csv"
+)
+
+correlation_path = os.path.join(
+    ROOT, "ATG_correlations.csv"
+)
+
+all_nodes_path = os.path.join(
+    ROOT, "ATG_all_nodes.csv"
+)
+
+summary_df.to_csv(
+    summary_path, index=False
+)
+
+correlation_df.to_csv(
+    correlation_path, index=False
+)
+
+node_df.to_csv(
+    all_nodes_path, index=False
+)
+
+# -------------------------------
+# 17. Final report
+# -------------------------------
+
+print("\n")
+print("=" * 70)
+print("FINAL EXPERIMENT SUMMARY")
 print("=" * 70)
 
-print("\nGAT accuracy:")
-
 print(
-    accuracy_df.groupby("dataset")["test_accuracy"]
-    .agg(["mean", "std"])
+    summary_df.to_string(
+        index=False,
+        float_format=lambda x: f"{x:.4f}"
+    )
 )
 
 print("\nCorrelation results:")
 
 print(
-    corr_df.groupby(
-        ["dataset", "feature"]
-    )["spearman_rho"].agg(["mean", "std"])
+    correlation_df.to_string(
+        index=False,
+        float_format=lambda x: f"{x:.4f}"
+    )
 )
 
-print("\nDisagreement quartiles:")
+print("\nAll files saved in:", ROOT)
 
-print(
-    quartile_result_df.groupby(
-        ["dataset", "disagreement_group"],
-        observed=False
-    )["mean_error_rate"].mean()
-)
+print("\nGenerated files:")
 
-print("\nFusion results:")
+for filename in sorted(os.listdir(ROOT)):
+    print(" -", filename)
 
-print(
-    fusion_df.groupby(
-        ["dataset", "lambda"]
-    )[[
-        "center_accuracy",
-        "fusion_accuracy",
-        "improved_count",
-        "harmed_count"
-    ]].mean()
-)
-
-
-# ============================================================
-# 12. Package ZIP
-# ============================================================
-
-zip_path = os.path.join(
-    OUTPUT_DIR,
-    "Neighbor_Conflict_Diagnostic_Results.zip"
-)
-
-with zipfile.ZipFile(
-    zip_path,
-    "w",
-    zipfile.ZIP_DEFLATED
-) as zf:
-
-    for filename in files_to_save:
-
-        file_path = os.path.join(
-            OUTPUT_DIR,
-            filename
-        )
-
-        zf.write(
-            file_path,
-            arcname=filename
-        )
-
-
-print("\n" + "=" * 70)
-print("EXPERIMENT COMPLETED")
-print("=" * 70)
-
-print("Result directory:", OUTPUT_DIR)
-print("ZIP file:", zip_path)
-
-print("\nDownloading result ZIP...")
-
-from google.colab import files
-files.download(zip_path)
+print("\nEXPERIMENT FINISHED.")
