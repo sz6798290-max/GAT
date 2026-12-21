@@ -28,7 +28,7 @@ SEED_MAP = {
 
 THRESHOLD = 0.8            # 阈值模式使用
 SELECT_MODE = "threshold"  # "threshold" 或 "ratio"
-SELECT_RATIO = 0.20        # ratio 模式下筛选比例，建议先跑 full 阈值模式记录实际比例
+SELECT_RATIO = 0.30        # ratio 模式下筛选比例，建议先跑 full 阈值模式记录实际比例
 
 # variant: (use_centering, use_relative)
 VARIANTS = {
@@ -420,7 +420,7 @@ def train_ta_slgat(data, seed, hidden, label_hidden, lr,
 
 def save_csv(path, rows, fields):
     with path.open("w", newline="", encoding="utf-8-sig") as f:
-        w = csv.DictWriter(f, fieldnames=fields)
+        w = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
         w.writeheader()
         w.writerows(rows)
 
