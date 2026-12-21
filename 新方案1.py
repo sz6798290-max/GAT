@@ -1,1001 +1,570 @@
-
-# ============================================================
-# ATG-inspired Local Geometric Cost Diagnostic Experiment
-# Datasets: Cora / CiteSeer / PubMed
-# Platform: Google Colab
-#
-# Experiments:
-# 1. Local feature similarity
-# 2. Effective dimension
-# 3. Projected convex-hull perimeter
-# 4. ATG-inspired geometric cost
-# 5. Local homophily
-# 6. GCN classification correctness correlation
-# 7. Statistical analysis and visualization
-#
-# Note:
-# This is an exploratory graph adaptation, NOT a theorem
-# or a direct implementation of the original ATG framework.
-# ============================================================
-
 import os
-import sys
+
+THREADS = int(os.environ.get("GNN_CPU_THREADS", str(min(2, os.cpu_count() or 1))))
+os.environ.setdefault("OMP_NUM_THREADS", str(THREADS))
+os.environ.setdefault("MKL_NUM_THREADS", str(THREADS))
+
+import csv
+import random
 import time
-import warnings
-import subprocess
-
-warnings.filterwarnings("ignore")
-
-# -------------------------------
-# 1. Install dependencies
-# -------------------------------
-
-print("=" * 70)
-print("ATG GEOMETRIC COST DIAGNOSTIC EXPERIMENT")
-print("=" * 70)
-
-subprocess.check_call([
-    sys.executable, "-m", "pip", "install", "-q",
-    "torch_geometric", "scipy", "pandas",
-    "matplotlib", "scikit-learn"
-])
+from pathlib import Path
 
 import numpy as np
-import pandas as pd
-import matplotlib.pyplot as plt
-
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
-
-from scipy.spatial import ConvexHull, QhullError
-from scipy.stats import spearmanr, pearsonr
-
 from torch_geometric.datasets import Planetoid
 from torch_geometric.nn import GCNConv
-from torch_geometric.utils import to_undirected, remove_self_loops
+from torch_geometric.utils import softmax, scatter
 
-# -------------------------------
-# 2. Configuration
-# -------------------------------
-
-SEEDS = [25, 66, 147, 596, 888]
-
+# ====== 实验配置 ======
 DATASETS = ["Cora", "CiteSeer", "PubMed"]
 
-HIDDEN_CHANNELS = 64
+SEED_MAP = {
+    "Cora":     [209, 216, 225, 293, 593],
+    "CiteSeer": [203, 360, 424, 493, 666],
+    "PubMed":   [62, 125, 272, 627, 784],
+}
+
+THRESHOLD = 0.8            # 阈值模式使用
+SELECT_MODE = "threshold"  # "threshold" 或 "ratio"
+SELECT_RATIO = 0.20        # ratio 模式下筛选比例，建议先跑 full 阈值模式记录实际比例
+
+# variant: (use_centering, use_relative)
+VARIANTS = {
+    "full":           (True,  True),   # 中心化 + 相对相似度差
+    "centering_only": (True,  False),  # 只中心化，去掉相对差
+    "relative_only":  (False, True),   # 只相对差，去掉中心化
+    "none":           (False, False),  # 两个都去掉：原始原型 + 绝对相似度
+}
+# =====================
+
+HIDDEN = {"Cora": 32, "CiteSeer": 32, "PubMed": 16}
+LABEL_HIDDEN = {"Cora": 16, "CiteSeer": 16, "PubMed": 8}
+LR_MAP = {"Cora": 0.005, "CiteSeer": 0.005, "PubMed": 0.05}
+
 DROPOUT = 0.5
-LR = 0.01
 WEIGHT_DECAY = 5e-4
-
-MAX_EPOCHS = 300
-PATIENCE = 50
-
-ROOT = "/content/ATG_experiment"
-os.makedirs(ROOT, exist_ok=True)
-
-DEVICE = torch.device(
-    "cuda" if torch.cuda.is_available() else "cpu"
-)
-
-print("Device:", DEVICE)
-print("Seeds:", SEEDS)
-print("Datasets:", DATASETS)
-print("Output directory:", ROOT)
-
-
-# -------------------------------
-# 3. Load datasets
-# -------------------------------
-
-def load_dataset(name):
-    dataset = Planetoid(
-        root=f"/content/Planetoid/{name}",
-        name=name
-    )
-
-    data = dataset[0]
-
-    edge_index = to_undirected(
-        data.edge_index,
-        num_nodes=data.num_nodes
-    )
-
-    edge_index, _ = remove_self_loops(edge_index)
-
-    data.edge_index = edge_index
-
-    return dataset, data
-
-
-# -------------------------------
-# 4. Global PCA projection
-# -------------------------------
-
-def global_pca_projection(x):
-    """
-    Project all node features into 2D using global PCA.
-
-    The projection is calculated from node features only.
-    Labels are never used.
-    """
-
-    x = x.detach().cpu().numpy().astype(np.float64)
-
-    x_centered = x - x.mean(axis=0, keepdims=True)
-
-    # SVD-based PCA
-    U, S, Vt = np.linalg.svd(
-        x_centered,
-        full_matrices=False
-    )
-
-    components = Vt[:2].T
-
-    z = x_centered @ components
-
-    # Normalize coordinates to avoid numerical scale issues
-    scale = np.std(z, axis=0)
-    scale[scale < 1e-12] = 1.0
-
-    z = z / scale
-
-    return z
-
-
-# -------------------------------
-# 5. Calculate convex hull perimeter
-# -------------------------------
-
-def convex_hull_perimeter(points):
-    """
-    Convex hull perimeter.
-
-    For fewer than 3 points, use twice the
-    distance between the two most distant points.
-    """
-
-    points = np.asarray(points, dtype=np.float64)
-
-    if len(points) <= 1:
-        return 0.0
-
-    # Remove duplicate points
-    points = np.unique(points, axis=0)
-
-    if len(points) <= 1:
-        return 0.0
-
-    if len(points) == 2:
-        return 2.0 * np.linalg.norm(
-            points[0] - points[1]
-        )
-
-    try:
-        hull = ConvexHull(points)
-        return float(hull.area)
-
-    except QhullError:
-        # Degenerate or collinear points
-        distances = np.linalg.norm(
-            points[:, None, :] - points[None, :, :],
-            axis=2
-        )
-
-        return float(2.0 * distances.max())
-
-
-# -------------------------------
-# 6. Effective dimension
-# -------------------------------
-
-def calculate_effective_dimension(features):
-    """
-    Entropy-based effective rank.
-
-    deff = exp(-sum(q_r * ln(q_r)))
-
-    q_r = lambda_r / sum(lambda)
-    """
-
-    features = np.asarray(
-        features, dtype=np.float64
-    )
-
-    if features.shape[0] <= 1:
-        return 1.0
-
-    centered = features - features.mean(
-        axis=0, keepdims=True
-    )
-
-    covariance = (
-        centered.T @ centered
-    ) / features.shape[0]
-
-    eigenvalues = np.linalg.eigvalsh(covariance)
-
-    eigenvalues = np.maximum(eigenvalues, 0.0)
-
-    total = eigenvalues.sum()
-
-    if total < 1e-12:
-        return 1.0
-
-    q = eigenvalues / total
-
-    q = q[q > 1e-12]
-
-    entropy = -np.sum(q * np.log(q))
-
-    return float(np.exp(entropy))
-
-
-# -------------------------------
-# 7. Neighbor similarity
-# -------------------------------
-
-def calculate_neighbor_similarity(features):
-    """
-    Mean pairwise cosine similarity.
-    """
-
-    features = np.asarray(
-        features, dtype=np.float64
-    )
-
-    k = len(features)
-
-    if k < 2:
-        return np.nan
-
-    norms = np.linalg.norm(
-        features, axis=1, keepdims=True
-    )
-
-    normalized = features / np.maximum(
-        norms, 1e-12
-    )
-
-    similarity = normalized @ normalized.T
-
-    upper = similarity[
-        np.triu_indices(k, k=1)
-    ]
-
-    return float(upper.mean())
-
-
-# -------------------------------
-# 8. Calculate local homophily
-# -------------------------------
-
-def calculate_local_homophily(
-    node_id, neighbors, labels
-):
-    """
-    Fraction of neighbors sharing the
-    central node's class.
-
-    Used ONLY for post-hoc analysis.
-    Never used to construct geometric cost.
-    """
-
-    if len(neighbors) == 0:
-        return np.nan
-
-    node_label = labels[node_id]
-
-    neighbor_labels = labels[neighbors]
-
-    return float(
-        np.mean(neighbor_labels == node_label)
-    )
-
-
-# -------------------------------
-# 9. Construct adjacency list
-# -------------------------------
-
-def build_neighbors(edge_index, num_nodes):
-
-    edge_index = edge_index.cpu().numpy()
-
-    neighbors = [
-        set() for _ in range(num_nodes)
-    ]
-
-    for src, dst in zip(
-        edge_index[0], edge_index[1]
-    ):
-        if src != dst:
-            neighbors[src].add(dst)
-
-    return [
-        np.array(sorted(list(v)), dtype=np.int64)
-        for v in neighbors
-    ]
-
-
-# -------------------------------
-# 10. Local geometric diagnostics
-# -------------------------------
-
-def calculate_all_diagnostics(data):
-
-    print("\nCalculating local geometric diagnostics...")
-
-    x = data.x.cpu().numpy().astype(np.float64)
-
-    labels = data.y.cpu().numpy()
-
-    n = data.num_nodes
-
-    neighbors = build_neighbors(
-        data.edge_index, n
-    )
-
-    # Global feature-based 2D projection
-    z = global_pca_projection(data.x)
-
-    records = []
-
-    for i in range(n):
-
-        nbrs = neighbors[i]
-
-        degree = len(nbrs)
-
-        if degree == 0:
-
-            records.append({
-                "node": i,
-                "degree": 0,
-                "similarity": np.nan,
-                "effective_dim": 1.0,
-                "perimeter": 0.0,
-                "geometric_cost": 0.0,
-                "homophily": np.nan
-            })
-
-            continue
-
-        neighbor_features = x[nbrs]
-
-        # A. Neighbor feature similarity
-        similarity = calculate_neighbor_similarity(
-            neighbor_features
-        )
-
-        # B. Effective dimension
-        effective_dim = calculate_effective_dimension(
-            neighbor_features
-        )
-
-        # C. Convex hull perimeter
-        perimeter = convex_hull_perimeter(
-            z[nbrs]
-        )
-
-        # D. ATG-inspired geometric cost
-        geometric_cost = (
-            perimeter / 2.0
-        ) * np.log2(
-            max(effective_dim, 1.0)
-        )
-
-        # E. Local homophily (post-hoc only)
-        homophily = calculate_local_homophily(
-            i, nbrs, labels
-        )
-
-        records.append({
-            "node": i,
-            "degree": degree,
-            "similarity": similarity,
-            "effective_dim": effective_dim,
-            "perimeter": perimeter,
-            "geometric_cost": geometric_cost,
-            "homophily": homophily
-        })
-
-    df = pd.DataFrame(records)
-
-    return df, neighbors
-
-
-# -------------------------------
-# 11. Simple GCN baseline
-# -------------------------------
-
-class GCN(torch.nn.Module):
-
-    def __init__(
-        self,
-        in_channels,
-        hidden_channels,
-        out_channels,
-        dropout
-    ):
-
-        super().__init__()
-
-        self.conv1 = GCNConv(
-            in_channels, hidden_channels
-        )
-
-        self.conv2 = GCNConv(
-            hidden_channels, out_channels
-        )
-
-        self.dropout = dropout
-
-    def forward(self, x, edge_index):
-
-        x = self.conv1(x, edge_index)
-
-        x = F.relu(x)
-
-        x = F.dropout(
-            x,
-            p=self.dropout,
-            training=self.training
-        )
-
-        x = self.conv2(x, edge_index)
-
-        return x
-
-
-# -------------------------------
-# 12. Train GCN
-# -------------------------------
-
-def train_gcn(data, seed):
-
-    torch.manual_seed(seed)
+PRETRAIN_EPOCHS = 200
+SELF_TRAIN_EPOCHS = 600
+PATIENCE = 100
+VALIDATE_EVERY = 5
+
+ALPHA = 0.5
+BETA = 0.5
+TEMPERATURE = 0.1
+LAMBDA_U = 1.0
+
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+OUT_DIR = Path.cwd() / "ta_slgat_ablation_results"
+OUT_DIR.mkdir(parents=True, exist_ok=True)
+
+torch.set_num_threads(THREADS)
+try:
+    torch.set_num_interop_threads(1)
+except RuntimeError:
+    pass
+
+
+def set_seed(seed):
+    random.seed(seed)
     np.random.seed(seed)
-
+    torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
+    torch.use_deterministic_algorithms(True, warn_only=True)
 
-    model = GCN(
-        data.num_features,
-        HIDDEN_CHANNELS,
-        int(data.y.max().item()) + 1,
-        DROPOUT
-    ).to(DEVICE)
 
-    data_device = data.to(DEVICE)
+def acc(logits, y, mask):
+    if not mask.any():
+        return 0.0
+    return float((logits[mask].argmax(-1) == y[mask]).float().mean().item())
 
-    optimizer = torch.optim.Adam(
-        model.parameters(),
-        lr=LR,
-        weight_decay=WEIGHT_DECAY
+
+def macro_f1(logits, y, mask, classes):
+    pred = logits[mask].argmax(-1).detach().cpu()
+    true = y[mask].detach().cpu()
+    values = []
+    for c in range(classes):
+        tp = int(((pred == c) & (true == c)).sum())
+        fp = int(((pred == c) & (true != c)).sum())
+        fn = int(((pred != c) & (true == c)).sum())
+        den = 2 * tp + fp + fn
+        values.append(2 * tp / den if den else 0.0)
+    return float(np.mean(values))
+
+
+def clone_state(model):
+    return {k: v.detach().clone() for k, v in model.state_dict().items()}
+
+
+def validate_now(epoch, max_epochs):
+    return epoch == 0 or (epoch + 1) % VALIDATE_EVERY == 0 or epoch + 1 == max_epochs
+
+
+def data_root():
+    env_root = os.environ.get("GNN_DATA_ROOT")
+    root = Path(env_root) if env_root else (Path.cwd() / "data")
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def load_data(root, name):
+    return Planetoid(root=str(root), name=name)[0].to(DEVICE)
+
+
+def prepare_graph(data):
+    n = data.num_nodes
+    data.self_loop_ids = torch.arange(n, device=data.edge_index.device)
+    classes = int(data.y.max().item()) + 1
+    data.onehot = F.one_hot(data.y, num_classes=classes).to(data.x.dtype)
+    data.class_train_masks = [data.train_mask & (data.y == c) for c in range(classes)]
+    return data
+
+
+# ============================================================
+# 模型结构
+# ============================================================
+class LabelGuidedAttention(nn.Module):
+    def __init__(self, in_dim, label_dim, out_dim, dropout):
+        super().__init__()
+        self.dropout = dropout
+        self.x_proj = nn.Linear(in_dim, out_dim, bias=False)
+        self.g_proj = nn.Linear(label_dim, out_dim, bias=False)
+        self.att = nn.Parameter(torch.empty(2 * out_dim))
+        self.bias = nn.Parameter(torch.zeros(out_dim))
+
+        nn.init.xavier_uniform_(self.x_proj.weight)
+        nn.init.xavier_uniform_(self.g_proj.weight)
+        nn.init.xavier_uniform_(self.att.view(1, -1))
+
+    def forward(self, x, label_repr, edge_index):
+        src, dst = edge_index
+        h, g = self.x_proj(x), self.g_proj(label_repr)
+        score = (g[dst] * self.att[:g.size(-1)]).sum(-1)
+        score = score + (h[src] * self.att[g.size(-1):]).sum(-1)
+        alpha = softmax(F.leaky_relu(score, 0.2), dst, num_nodes=x.size(0))
+        alpha = F.dropout(alpha, p=self.dropout, training=self.training)
+        out = scatter(
+            alpha.unsqueeze(-1) * h[src],
+            dst,
+            dim=0,
+            dim_size=x.size(0),
+            reduce="sum"
+        )
+        return out + self.bias
+
+
+class SLGAT(nn.Module):
+    def __init__(self, in_dim, hidden, label_hidden, classes, dropout):
+        super().__init__()
+        self.dropout = dropout
+        self.gcn1 = GCNConv(in_dim, hidden)
+        self.gcn2 = GCNConv(hidden, classes)
+        self.lc1 = GCNConv(classes, label_hidden)
+        self.lc2 = GCNConv(label_hidden, label_hidden)
+        self.att1 = LabelGuidedAttention(in_dim, label_hidden, hidden, dropout)
+        self.att2 = LabelGuidedAttention(hidden, label_hidden, classes, dropout)
+
+    def forward(self, x, edge_index):
+        z = F.dropout(x, p=self.dropout, training=self.training)
+        z = F.relu(self.gcn1(z, edge_index))
+        z = F.dropout(z, p=self.dropout, training=self.training)
+        gcn_logits = self.gcn2(z, edge_index)
+
+        label_repr = F.relu(self.lc1(F.softmax(gcn_logits, -1), edge_index))
+        label_repr = F.dropout(label_repr, p=self.dropout, training=self.training)
+        label_repr = self.lc2(label_repr, edge_index)
+
+        h = F.dropout(x, p=self.dropout, training=self.training)
+        h = F.elu(self.att1(h, label_repr, edge_index))
+        h = F.dropout(h, p=self.dropout, training=self.training)
+        att_logits = self.att2(h, label_repr, edge_index)
+
+        return 0.5 * (gcn_logits + att_logits)
+
+
+# ============================================================
+# 拓扑打分
+# ============================================================
+def build_neighbor_dist(data, probs, num_classes):
+    src, dst = data.edge_index
+    label_signal = probs.detach().clone()
+    true_onehot = F.one_hot(data.y, num_classes=num_classes).to(dtype=probs.dtype)
+    label_signal[data.train_mask] = true_onehot[data.train_mask]
+
+    ids = data.self_loop_ids
+    src_all = torch.cat([src, ids])
+    dst_all = torch.cat([dst, ids])
+
+    sums = scatter(
+        label_signal[src_all],
+        dst_all,
+        dim=0,
+        dim_size=data.num_nodes,
+        reduce="sum"
     )
+    counts = scatter(
+        torch.ones(dst_all.numel(), device=probs.device, dtype=probs.dtype),
+        dst_all,
+        dim=0,
+        dim_size=data.num_nodes,
+        reduce="sum"
+    ).clamp_min(1.0)
+    return sums / counts.unsqueeze(-1)
 
+
+def topology_scores_full(data, probs, alpha, beta,
+                         use_centering=True, use_relative=True):
+    num_classes = data.onehot.size(-1)
+    neighbor_dist = build_neighbor_dist(data, probs, num_classes)
+
+    prototypes = torch.zeros(
+        num_classes, num_classes,
+        device=probs.device, dtype=probs.dtype
+    )
+    for c in range(num_classes):
+        class_mask = data.train_mask & (data.y == c)
+        if class_mask.any():
+            prototypes[c] = neighbor_dist[class_mask].mean(dim=0)
+        else:
+            prototypes[c] = F.one_hot(
+                torch.tensor(c, device=probs.device),
+                num_classes=num_classes
+            ).to(dtype=probs.dtype)
+
+    if use_centering:
+        p_bar = prototypes.mean(dim=0, keepdim=True)
+        prototypes_eval = prototypes - p_bar
+    else:
+        prototypes_eval = prototypes
+
+    node_pattern = F.normalize(neighbor_dist, p=2, dim=-1)
+    proto_norm = F.normalize(prototypes_eval, p=2, dim=-1)
+    cos_all = node_pattern @ proto_norm.T
+
+    confidence, predicted = probs.max(dim=-1)
+    pred_cos = cos_all.gather(1, predicted.unsqueeze(1)).squeeze(1)
+
+    if use_relative:
+        mask_other = torch.ones_like(cos_all, dtype=torch.bool)
+        mask_other.scatter_(1, predicted.unsqueeze(1), False)
+        other_max = cos_all.masked_fill(~mask_other, -1e9).max(dim=1).values
+        topo = (pred_cos - other_max + 2.0) / 4.0
+    else:
+        topo = (pred_cos + 1.0) / 2.0
+
+    topo = topo.clamp(0.0, 1.0)
+    return alpha * confidence + beta * topo
+
+
+def select_pseudo_nodes(fused, unlabeled_mask):
+    if SELECT_MODE == "threshold":
+        return unlabeled_mask & (fused >= THRESHOLD)
+
+    idx = torch.nonzero(unlabeled_mask, as_tuple=False).squeeze(1)
+    k = int(round(SELECT_RATIO * idx.numel()))
+
+    if k <= 0:
+        return torch.zeros_like(unlabeled_mask)
+    if k >= idx.numel():
+        return unlabeled_mask.clone()
+
+    order = torch.argsort(fused[idx], descending=True)
+    sel_idx = idx[order[:k]]
+    selected = torch.zeros_like(unlabeled_mask)
+    selected[sel_idx] = True
+    return selected
+
+
+# ============================================================
+# 训练
+# ============================================================
+def train_ta_slgat(data, seed, hidden, label_hidden, lr,
+                   variant, use_centering, use_relative):
+    set_seed(seed)
+    classes = int(data.y.max().item()) + 1
+    model = SLGAT(
+        data.num_features, hidden, label_hidden, classes, DROPOUT
+    ).to(DEVICE)
+    opt = torch.optim.Adam(
+        model.parameters(), lr=lr, weight_decay=WEIGHT_DECAY
+    )
+    start = time.perf_counter()
+
+    # 阶段一：监督预训练
     best_val = -1.0
-    best_test = 0.0
     best_state = None
-
     best_epoch = 0
-    patience_counter = 0
+    wait = 0
 
-    for epoch in range(1, MAX_EPOCHS + 1):
-
+    for epoch in range(PRETRAIN_EPOCHS):
         model.train()
-
-        optimizer.zero_grad()
-
-        out = model(
-            data_device.x,
-            data_device.edge_index
-        )
-
-        loss = F.cross_entropy(
-            out[data_device.train_mask],
-            data_device.y[data_device.train_mask]
-        )
-
+        opt.zero_grad(set_to_none=True)
+        logits = model(data.x, data.edge_index)
+        loss = F.cross_entropy(logits[data.train_mask], data.y[data.train_mask])
         loss.backward()
+        opt.step()
 
-        optimizer.step()
+        if validate_now(epoch, PRETRAIN_EPOCHS):
+            model.eval()
+            with torch.inference_mode():
+                val = acc(model(data.x, data.edge_index), data.y, data.val_mask)
+            if val > best_val:
+                best_val = val
+                best_state = clone_state(model)
+                best_epoch = epoch + 1
+                wait = 0
+            else:
+                wait += VALIDATE_EVERY
 
+        if wait >= PATIENCE:
+            break
+
+    if best_state is None:
+        raise RuntimeError("预训练失败：没有保存最佳参数")
+
+    model.load_state_dict(best_state)
+    pretrain_actual_epochs = epoch + 1
+
+    # 阶段二：自训练与伪标签筛选
+    best_val = -1.0
+    best_state = clone_state(model)
+    best_epoch = 0
+    wait = 0
+    best_selected_count = 0
+    best_selected_ratio = 0.0
+
+    for epoch in range(SELF_TRAIN_EPOCHS):
         model.eval()
-
         with torch.no_grad():
+            logits_unlabeled = model(data.x, data.edge_index)
+            probs = F.softmax(logits_unlabeled, -1)
 
-            out = model(
-                data_device.x,
-                data_device.edge_index
+            fused = topology_scores_full(
+                data,
+                probs,
+                ALPHA,
+                BETA,
+                use_centering=use_centering,
+                use_relative=use_relative
             )
 
-            pred = out.argmax(dim=1)
+            unlabeled_mask = ~data.train_mask
+            selected = select_pseudo_nodes(fused, unlabeled_mask)
+            selected_count = int(selected.sum().item())
+            selected_ratio = selected_count / max(1, int(unlabeled_mask.sum().item()))
 
-            val_acc = (
-                pred[data_device.val_mask]
-                == data_device.y[data_device.val_mask]
-            ).float().mean().item()
+            targets = F.softmax(logits_unlabeled / TEMPERATURE, -1)
 
-            test_acc = (
-                pred[data_device.test_mask]
-                == data_device.y[data_device.test_mask]
-            ).float().mean().item()
+        model.train()
+        opt.zero_grad(set_to_none=True)
+        logits = model(data.x, data.edge_index)
 
-        if val_acc > best_val:
+        loss_sup = F.cross_entropy(
+            logits[data.train_mask],
+            data.y[data.train_mask]
+        )
 
-            best_val = val_acc
-
-            best_test = test_acc
-
-            best_epoch = epoch
-
-            best_state = {
-                k: v.detach().cpu().clone()
-                for k, v in model.state_dict().items()
-            }
-
-            patience_counter = 0
-
+        if selected.any():
+            loss_unsup = -(
+                targets[selected] * F.log_softmax(logits[selected], -1)
+            ).sum(-1).mean()
         else:
+            loss_unsup = logits.sum() * 0.0
 
-            patience_counter += 1
+        (loss_sup + LAMBDA_U * loss_unsup).backward()
+        opt.step()
 
-        if patience_counter >= PATIENCE:
+        if validate_now(epoch, SELF_TRAIN_EPOCHS):
+            model.eval()
+            with torch.inference_mode():
+                val = acc(model(data.x, data.edge_index), data.y, data.val_mask)
+
+            if val > best_val:
+                best_val = val
+                best_state = clone_state(model)
+                wait = 0
+                best_epoch = pretrain_actual_epochs + epoch + 1
+                best_selected_count = selected_count
+                best_selected_ratio = selected_ratio
+            else:
+                wait += VALIDATE_EVERY
+
+        if wait >= PATIENCE:
             break
 
     model.load_state_dict(best_state)
-
-    model = model.to(DEVICE)
-
     model.eval()
 
-    with torch.no_grad():
-
-        logits = model(
-            data_device.x,
-            data_device.edge_index
+    with torch.inference_mode():
+        test_logits = model(data.x, data.edge_index)
+        test_acc = acc(test_logits, data.y, data.test_mask)
+        test_f1 = macro_f1(
+            test_logits, data.y, data.test_mask, classes
         )
 
-        predictions = logits.argmax(dim=1)
-
-        correct = (
-            predictions == data_device.y
-        ).cpu().numpy().astype(float)
-
-    test_mask = data.test_mask.cpu().numpy()
-
-    test_correct = correct[test_mask]
-
-    result = {
-        "seed": seed,
-        "best_val_acc": best_val,
-        "test_acc": float(test_correct.mean()),
-        "best_epoch": best_epoch,
-        "correctness": correct
-    }
-
-    return result
-
-
-# -------------------------------
-# 13. Statistical correlations
-# -------------------------------
-
-def safe_correlation(x, y):
-
-    x = np.asarray(x)
-    y = np.asarray(y)
-
-    valid = (
-        np.isfinite(x) &
-        np.isfinite(y)
+    return dict(
+        val_acc=best_val,
+        test_acc=test_acc,
+        test_macro_f1=test_f1,
+        best_epoch=best_epoch,
+        elapsed_sec=time.perf_counter() - start,
+        selected_pseudo_nodes=best_selected_count,
+        selected_ratio=best_selected_ratio,
+        variant=variant
     )
 
-    x = x[valid]
-    y = y[valid]
 
-    if len(x) < 3:
-        return np.nan, np.nan
-
-    if np.std(x) < 1e-12 or np.std(y) < 1e-12:
-        return np.nan, np.nan
-
-    result = spearmanr(x, y)
-
-    return float(result.statistic), float(result.pvalue)
+def save_csv(path, rows, fields):
+    with path.open("w", newline="", encoding="utf-8-sig") as f:
+        w = csv.DictWriter(f, fieldnames=fields)
+        w.writeheader()
+        w.writerows(rows)
 
 
-# -------------------------------
-# 14. Visualization
-# -------------------------------
+def main():
+    print("=" * 92)
+    print("TA-SLGAT Ablation Experiment")
+    print(f"SELECT_MODE={SELECT_MODE}, THRESHOLD={THRESHOLD}, SELECT_RATIO={SELECT_RATIO}")
+    print(f"VARIANTS={VARIANTS}")
+    print(f"SEED_MAP={SEED_MAP}")
+    print(f"LR_MAP={LR_MAP}; pseudo tau={TEMPERATURE}; alpha={ALPHA}, beta={BETA}")
+    print(f"Device={DEVICE}; output={OUT_DIR.resolve()}")
+    print("=" * 92)
 
-def plot_diagnostics(df, dataset_name):
+    root = data_root()
+    all_rows = []
 
-    columns = [
-        "geometric_cost",
-        "effective_dim",
-        "perimeter",
-        "similarity",
-        "homophily"
-    ]
+    for name in DATASETS:
+        data = prepare_graph(load_data(root, name))
+        hidden = HIDDEN[name]
+        label_hidden = LABEL_HIDDEN[name]
+        lr = LR_MAP[name]
+        classes = int(data.y.max().item()) + 1
+        current_seeds = SEED_MAP[name]
 
-    fig, axes = plt.subplots(
-        2, 3, figsize=(16, 9)
-    )
-
-    axes = axes.flatten()
-
-    for idx, col in enumerate(columns):
-
-        values = df[col].dropna()
-
-        axes[idx].hist(
-            values,
-            bins=35,
-            edgecolor="black",
-            alpha=0.8
+        print(
+            f"\n{'#' * 92}\n"
+            f"{name}: nodes={data.num_nodes}, features={data.num_features}, "
+            f"classes={classes}, lr={lr}, "
+            f"train/val/test={int(data.train_mask.sum())}/"
+            f"{int(data.val_mask.sum())}/{int(data.test_mask.sum())}"
         )
+        print(f"Seeds: {current_seeds}")
 
-        axes[idx].set_title(
-            f"{col} distribution"
-        )
+        for variant, (use_centering, use_relative) in VARIANTS.items():
+            print(f"\n========== {name} | {variant} ==========")
+            for seed in current_seeds:
+                print(f"\n--- {name} {variant} seed={seed} ---")
 
-        axes[idx].set_xlabel(col)
+                r = train_ta_slgat(
+                    data,
+                    seed,
+                    hidden,
+                    label_hidden,
+                    lr,
+                    variant,
+                    use_centering,
+                    use_relative
+                )
+                r.update(dataset=name, seed=seed, model=variant)
+                all_rows.append(r)
 
-        axes[idx].set_ylabel("Node count")
+                print(
+                    f"{variant} val={r['val_acc']:.4f} "
+                    f"test_acc={r['test_acc']:.4f} "
+                    f"macro_f1={r['test_macro_f1']:.4f} "
+                    f"pseudo_nodes={r['selected_pseudo_nodes']} "
+                    f"ratio={r['selected_ratio']:.4f} "
+                    f"epoch={r['best_epoch']} "
+                    f"time={r['elapsed_sec']:.1f}s"
+                )
 
-    axes[5].scatter(
-        df["geometric_cost"],
-        df["homophily"],
-        alpha=0.35,
-        s=12
-    )
+                save_csv(
+                    OUT_DIR / "results_per_seed.csv",
+                    all_rows,
+                    [
+                        "dataset",
+                        "seed",
+                        "model",
+                        "val_acc",
+                        "test_acc",
+                        "test_macro_f1",
+                        "best_epoch",
+                        "elapsed_sec",
+                        "selected_pseudo_nodes",
+                        "selected_ratio"
+                    ]
+                )
 
-    axes[5].set_xlabel("Geometric cost")
+    # 汇总
+    summary = []
+    print("\n" + "=" * 92)
+    print("FINAL SUMMARY (mean +/- sample std)")
+    print("=" * 92)
 
-    axes[5].set_ylabel("Local homophily")
-
-    axes[5].set_title(
-        "Geometric cost vs homophily"
-    )
-
-    plt.suptitle(
-        f"{dataset_name} - ATG Diagnostic",
-        fontsize=15
-    )
-
-    plt.tight_layout()
-
-    path = os.path.join(
-        ROOT,
-        f"{dataset_name}_diagnostics.png"
-    )
-
-    plt.savefig(
-        path,
-        dpi=200,
-        bbox_inches="tight"
-    )
-
-    plt.show()
-
-    print("Saved:", path)
-
-
-def plot_correctness(df, dataset_name):
-
-    valid = df[
-        np.isfinite(df["geometric_cost"]) &
-        np.isfinite(df["correctness"])
-    ].copy()
-
-    if len(valid) < 10:
-        return
-
-    # Divide nodes into five cost groups
-    valid["cost_group"] = pd.qcut(
-        valid["geometric_cost"],
-        q=5,
-        duplicates="drop"
-    )
-
-    grouped = valid.groupby(
-        "cost_group",
-        observed=True
-    )["correctness"].mean()
-
-    plt.figure(figsize=(9, 5))
-
-    plt.bar(
-        range(len(grouped)),
-        grouped.values,
-        edgecolor="black"
-    )
-
-    plt.xticks(
-        range(len(grouped)),
-        [str(x) for x in grouped.index],
-        rotation=25,
-        ha="right"
-    )
-
-    plt.ylabel("Classification correctness rate")
-
-    plt.xlabel("Geometric cost groups")
-
-    plt.title(
-        f"{dataset_name}: Cost vs Classification Correctness"
-    )
-
-    plt.tight_layout()
-
-    path = os.path.join(
-        ROOT,
-        f"{dataset_name}_correctness.png"
-    )
-
-    plt.savefig(path, dpi=200)
-
-    plt.show()
-
-    print("Saved:", path)
-
-
-# -------------------------------
-# 15. Main experiment
-# -------------------------------
-
-all_summary = []
-
-all_correlations = []
-
-all_node_results = []
-
-for dataset_name in DATASETS:
-
-    print("\n")
-    print("#" * 70)
-    print("DATASET:", dataset_name)
-    print("#" * 70)
-
-    dataset, data = load_dataset(dataset_name)
-
-    print("Nodes:", data.num_nodes)
-    print("Features:", data.num_features)
-    print("Classes:", dataset.num_classes)
-    print("Edges:", data.edge_index.size(1))
-
-    # Step 1: Geometric diagnostics
-    df, neighbors = calculate_all_diagnostics(data)
-
-    print("\nGeometric statistics:")
-
-    print(
-        df[
-            [
-                "degree",
-                "similarity",
-                "effective_dim",
-                "perimeter",
-                "geometric_cost",
-                "homophily"
+    for name in DATASETS:
+        for variant in VARIANTS:
+            g = [
+                r for r in all_rows
+                if r["dataset"] == name and r["model"] == variant
             ]
-        ].describe().round(4)
+            if not g:
+                continue
+
+            row = {
+                "dataset": name,
+                "model": variant,
+                "n_seeds": len(g)
+            }
+
+            for metric in [
+                "val_acc",
+                "test_acc",
+                "test_macro_f1",
+                "elapsed_sec",
+                "selected_ratio"
+            ]:
+                vals = np.array([float(r[metric]) for r in g])
+                row[metric + "_mean"] = float(vals.mean())
+                row[metric + "_std"] = (
+                    float(vals.std(ddof=1)) if len(vals) > 1 else 0.0
+                )
+
+            summary.append(row)
+            print(
+                f"{name:8s} {variant:15s} "
+                f"Acc={row['test_acc_mean']:.4f}+/-{row['test_acc_std']:.4f} "
+                f"F1={row['test_macro_f1_mean']:.4f}+/-{row['test_macro_f1_std']:.4f} "
+                f"ratio={row['selected_ratio_mean']:.4f}"
+            )
+
+    save_csv(
+        OUT_DIR / "summary_mean_std.csv",
+        summary,
+        [
+            "dataset",
+            "model",
+            "n_seeds",
+            "val_acc_mean",
+            "val_acc_std",
+            "test_acc_mean",
+            "test_acc_std",
+            "test_macro_f1_mean",
+            "test_macro_f1_std",
+            "elapsed_sec_mean",
+            "elapsed_sec_std",
+            "selected_ratio_mean",
+            "selected_ratio_std"
+        ]
     )
 
-    # Step 2: GCN classification
-    print("\nTraining GCN baseline...")
-
-    seed_results = []
-
-    for seed in SEEDS:
-
-        start = time.time()
-
-        result = train_gcn(data, seed)
-
-        seed_results.append(result)
-
-        elapsed = time.time() - start
-
-        print(
-            f"Seed {seed}: "
-            f"Val={result['best_val_acc']:.4f}, "
-            f"Test={result['test_acc']:.4f}, "
-            f"Epoch={result['best_epoch']}, "
-            f"Time={elapsed:.1f}s"
-        )
-
-    # Step 3: Aggregate node correctness
-    correctness_matrix = np.stack([
-        r["correctness"]
-        for r in seed_results
-    ])
-
-    df["correctness"] = correctness_matrix.mean(
-        axis=0
-    )
-
-    # Step 4: Correlation analysis
-    print("\nCorrelation analysis:")
-
-    metric_names = [
-        "geometric_cost",
-        "effective_dim",
-        "perimeter",
-        "similarity"
-    ]
-
-    for metric in metric_names:
-
-        rho, p = safe_correlation(
-            df[metric],
-            df["homophily"]
-        )
-
-        rho_acc, p_acc = safe_correlation(
-            df[metric],
-            df["correctness"]
-        )
-
-        print(
-            f"{metric:20s} | "
-            f"Homophily rho={rho:.4f}, p={p:.5g} | "
-            f"Correctness rho={rho_acc:.4f}, "
-            f"p={p_acc:.5g}"
-        )
-
-        all_correlations.append({
-            "dataset": dataset_name,
-            "metric": metric,
-            "homophily_spearman": rho,
-            "homophily_p": p,
-            "correctness_spearman": rho_acc,
-            "correctness_p": p_acc
-        })
-
-    # Step 5: GCN results
-    test_scores = [
-        r["test_acc"] for r in seed_results
-    ]
-
-    val_scores = [
-        r["best_val_acc"] for r in seed_results
-    ]
-
-    print("\nGCN results:")
-
-    print(
-        f"Test Accuracy: "
-        f"{np.mean(test_scores):.4f} "
-        f"+/- {np.std(test_scores, ddof=1):.4f}"
-    )
-
-    print(
-        f"Validation Accuracy: "
-        f"{np.mean(val_scores):.4f} "
-        f"+/- {np.std(val_scores, ddof=1):.4f}"
-    )
-
-    # Step 6: Visualizations
-    plot_diagnostics(df, dataset_name)
-
-    plot_correctness(df, dataset_name)
-
-    # Step 7: Save results
-    csv_path = os.path.join(
-        ROOT,
-        f"{dataset_name}_node_diagnostics.csv"
-    )
-
-    df.to_csv(
-        csv_path,
-        index=False
-    )
-
-    print("Saved:", csv_path)
-
-    all_node_results.append(df.assign(
-        dataset=dataset_name
-    ))
-
-    all_summary.append({
-        "dataset": dataset_name,
-        "nodes": data.num_nodes,
-        "features": data.num_features,
-        "classes": dataset.num_classes,
-        "mean_geometric_cost": df[
-            "geometric_cost"
-        ].mean(),
-        "std_geometric_cost": df[
-            "geometric_cost"
-        ].std(),
-        "mean_effective_dim": df[
-            "effective_dim"
-        ].mean(),
-        "mean_perimeter": df[
-            "perimeter"
-        ].mean(),
-        "mean_similarity": df[
-            "similarity"
-        ].mean(),
-        "mean_homophily": df[
-            "homophily"
-        ].mean(),
-        "test_acc_mean": np.mean(test_scores),
-        "test_acc_std": np.std(
-            test_scores, ddof=1
-        )
-    })
+    print(f"\n逐 seed 结果：{(OUT_DIR / 'results_per_seed.csv').resolve()}")
+    print(f"汇总结果：   {(OUT_DIR / 'summary_mean_std.csv').resolve()}")
 
 
-# -------------------------------
-# 16. Export overall results
-# -------------------------------
-
-summary_df = pd.DataFrame(all_summary)
-
-correlation_df = pd.DataFrame(all_correlations)
-
-node_df = pd.concat(
-    all_node_results,
-    ignore_index=True
-)
-
-summary_path = os.path.join(
-    ROOT, "ATG_summary.csv"
-)
-
-correlation_path = os.path.join(
-    ROOT, "ATG_correlations.csv"
-)
-
-all_nodes_path = os.path.join(
-    ROOT, "ATG_all_nodes.csv"
-)
-
-summary_df.to_csv(
-    summary_path, index=False
-)
-
-correlation_df.to_csv(
-    correlation_path, index=False
-)
-
-node_df.to_csv(
-    all_nodes_path, index=False
-)
-
-# -------------------------------
-# 17. Final report
-# -------------------------------
-
-print("\n")
-print("=" * 70)
-print("FINAL EXPERIMENT SUMMARY")
-print("=" * 70)
-
-print(
-    summary_df.to_string(
-        index=False,
-        float_format=lambda x: f"{x:.4f}"
-    )
-)
-
-print("\nCorrelation results:")
-
-print(
-    correlation_df.to_string(
-        index=False,
-        float_format=lambda x: f"{x:.4f}"
-    )
-)
-
-print("\nAll files saved in:", ROOT)
-
-print("\nGenerated files:")
-
-for filename in sorted(os.listdir(ROOT)):
-    print(" -", filename)
-
-print("\nEXPERIMENT FINISHED.")
+if __name__ == "__main__":
+    main()
